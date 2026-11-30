@@ -3,35 +3,60 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { chromium } = require('playwright');
 
 const gankOrderStorePath = path.join(os.tmpdir(), `shopomelet-gank-interaction-${process.pid}.json`);
+const transactionAuditPath = path.join(os.tmpdir(), `shopomelet-audit-interaction-${process.pid}.jsonl`);
 process.env.GANK_ORDER_STORE_PATH = gankOrderStorePath;
+process.env.TRANSACTION_AUDIT_PATH = transactionAuditPath;
 process.env.GANK_STREAM_URL = 'https://stream.ganknow.com/00000000-0000-4000-8000-000000000001';
 delete process.env.TRUEMONEY_MODE;
+delete process.env.TRUEMONEY_REVIEW_CHANNEL;
+delete process.env.TRUEMONEY_SERVICE_HOURS;
 
 const interactionCreateEvent = require('../events/interactionCreate');
 const {
     parseTrueMoneyLink,
-    parseBahtToSatang,
-    inspectVerifiedVoucher,
-    inspectRedeemedVoucher,
-    acquirePaymentSlot,
-    releasePaymentSlot,
+    getTrueMoneyMode,
+    parseReviewActionCustomId,
+    parseRejectModalCustomId,
+    acquireSubmissionSlot,
+    releaseSubmissionSlot,
     resetPaymentStateForTests,
 } = interactionCreateEvent._internals;
 
-function verifyResponse({ amount = '20.00', member = 1, code = 'SUCCESS' } = {}) {
-    return {
-        status: { code },
-        data: {
-            voucher: {
-                amount_baht: amount,
-                member,
-            },
-        },
+function setManualTrueMoneyEnv(t, { mode = 'manual', reviewChannel = '1500000000000000001', logChannel = '1500000000000000001', serviceHours = null } = {}) {
+    const originals = {
+        TRUEMONEY_MODE: process.env.TRUEMONEY_MODE,
+        TRUEMONEY_REVIEW_CHANNEL: process.env.TRUEMONEY_REVIEW_CHANNEL,
+        LOG_CHANNEL: process.env.LOG_CHANNEL,
+        TRUEMONEY_SERVICE_HOURS: process.env.TRUEMONEY_SERVICE_HOURS,
     };
+
+    if (mode === null) delete process.env.TRUEMONEY_MODE;
+    else process.env.TRUEMONEY_MODE = mode;
+
+    if (reviewChannel === null) delete process.env.TRUEMONEY_REVIEW_CHANNEL;
+    else process.env.TRUEMONEY_REVIEW_CHANNEL = reviewChannel;
+
+    if (logChannel === null) delete process.env.LOG_CHANNEL;
+    else process.env.LOG_CHANNEL = logChannel;
+
+    if (serviceHours === null) delete process.env.TRUEMONEY_SERVICE_HOURS;
+    else process.env.TRUEMONEY_SERVICE_HOURS = serviceHours;
+
+    t.after(() => {
+        for (const [key, value] of Object.entries(originals)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+        resetPaymentStateForTests();
+    });
 }
+
+test.after(async () => {
+    await fs.rm(gankOrderStorePath, { force: true });
+    await fs.rm(transactionAuditPath, { force: true });
+});
 
 test('รับเฉพาะลิงก์ HTTPS จาก gift.truemoney.com ที่มี voucher hash ถูกต้อง', () => {
     assert.equal(
@@ -44,95 +69,23 @@ test('รับเฉพาะลิงก์ HTTPS จาก gift.truemoney.com
     assert.equal(parseTrueMoneyLink('https://gift.truemoney.com/campaign/?v=AbCdEf123456&v=OtherHash99'), null);
 });
 
-test('แปลงเงินบาทเป็นสตางค์แบบจำนวนเต็มและปฏิเสธค่ากำกวม', () => {
-    assert.equal(parseBahtToSatang('20'), 2_000);
-    assert.equal(parseBahtToSatang('20.5'), 2_050);
-    assert.equal(parseBahtToSatang('20.05'), 2_005);
-    assert.equal(parseBahtToSatang('20abc'), null);
-    assert.equal(parseBahtToSatang('NaN'), null);
-    assert.equal(parseBahtToSatang('20.001'), null);
-});
-
-test('ซองคนเดียวที่ยอดถึงกำหนดผ่านการตรวจสอบ', () => {
-    assert.deepEqual(inspectVerifiedVoucher(verifyResponse(), 2_000), {
-        ok: true,
-        amountSatang: 2_000,
-        recipientCount: 1,
-    });
-});
-
-test('ยอดต่ำกว่ากำหนดถูกปฏิเสธก่อน redeem', () => {
-    assert.deepEqual(inspectVerifiedVoucher(verifyResponse({ amount: '9.99' }), 1_000), {
-        ok: false,
-        step: 'insufficient',
-        amountSatang: 999,
-    });
-});
-
-test('ซองหลายคนถูกปฏิเสธแม้ยอดรวมถึงราคา', () => {
-    assert.deepEqual(inspectVerifiedVoucher(verifyResponse({ amount: '50.00', member: 5 }), 5_000), {
-        ok: false,
-        step: 'multi_recipient',
-        recipientCount: 5,
-    });
-});
-
-test('response ที่ไม่บอกจำนวนผู้รับถูกปฏิเสธแบบ fail closed', () => {
-    const response = verifyResponse();
-    delete response.data.voucher.member;
-    assert.deepEqual(inspectVerifiedVoucher(response, 2_000), {
-        ok: false,
-        step: 'cannot_verify_recipient_count',
-    });
-});
-
-test('ตรวจยอดที่ได้รับจาก redeem response อีกครั้ง', () => {
-    const redeemResponse = {
-        status: { code: 'SUCCESS' },
-        data: { voucher: { redeemed_amount_baht: '9.00' } },
-    };
-    assert.deepEqual(inspectRedeemedVoucher(redeemResponse, 2_000, 1_000), {
-        ok: false,
-        step: 'redeemed_below_minimum',
-        code: 'SUCCESS',
-        amountSatang: 900,
-    });
-});
-
-test('ถ้า redeem response ไม่มีจำนวนเงิน ใช้ยอด verify ได้เฉพาะ flow ซองคนเดียวที่ผ่านแล้ว', () => {
-    assert.deepEqual(inspectRedeemedVoucher({ status: { code: 'SUCCESS' } }, 2_000, 2_000), {
-        ok: true,
-        code: 'SUCCESS',
-        amountSatang: 2_000,
-        amountSource: 'verified_single_recipient',
-    });
-});
-
-test('กันผู้ใช้และ voucher เดิมทำงานซ้อนกัน', () => {
+test('กันผู้ใช้ส่งซองซ้อนกันและบังคับ cooldown ระหว่างส่ง', () => {
     resetPaymentStateForTests();
     const now = 100_000;
-    assert.deepEqual(acquirePaymentSlot('user-1', 'voucher-1', now), { ok: true });
-    assert.equal(acquirePaymentSlot('user-1', 'voucher-2', now).reason, 'user_busy');
-    assert.equal(acquirePaymentSlot('user-2', 'voucher-1', now).reason, 'voucher_busy');
-    releasePaymentSlot('user-1', 'voucher-1');
-    assert.equal(acquirePaymentSlot('user-1', 'voucher-2', now).reason, 'cooldown');
+    assert.deepEqual(acquireSubmissionSlot('user-1', 'fp-1', now), { ok: true });
+    assert.equal(acquireSubmissionSlot('user-1', 'fp-2', now).reason, 'user_busy');
+    releaseSubmissionSlot('user-1');
+    assert.equal(acquireSubmissionSlot('user-1', 'fp-2', now).reason, 'cooldown');
+    assert.deepEqual(acquireSubmissionSlot('user-1', 'fp-2', now + 20_000), { ok: true });
+    releaseSubmissionSlot('user-1');
 });
 
-test('จำกัดการตรวจซองพร้อมกันทั้งระบบไม่เกินสองงาน', () => {
-    resetPaymentStateForTests();
-    const now = 200_000;
-    assert.deepEqual(acquirePaymentSlot('user-1', 'voucher-1', now), { ok: true });
-    assert.deepEqual(acquirePaymentSlot('user-2', 'voucher-2', now), { ok: true });
-    assert.equal(acquirePaymentSlot('user-3', 'voucher-3', now).reason, 'system_busy');
-    releasePaymentSlot('user-1', 'voucher-1');
-    releasePaymentSlot('user-2', 'voucher-2');
+test('ไม่เปิดโหมดซอง TrueMoney เมื่อไม่มีห้องตรวจซอง (fail closed)', (t) => {
+    setManualTrueMoneyEnv(t, { mode: 'manual', reviewChannel: null, logChannel: null });
+    assert.equal(getTrueMoneyMode(), null);
 });
 
-test.after(async () => {
-    await fs.rm(gankOrderStorePath, { force: true });
-});
-
-test('ปุ่มตัวละครสร้างรายการ Gank ที่ผูกกับ Discord user และยศ', async () => {
+test('ปุ่มตัวละครสร้างรายการ Gank ที่ผูกกับ Discord user และยศเมื่อปิด TrueMoney', async () => {
     let reply;
     await interactionCreateEvent.execute({
         isButton: () => true,
@@ -148,7 +101,7 @@ test('ปุ่มตัวละครสร้างรายการ Gank �
     assert.equal(reply.components[0].toJSON().components[0].url, 'https://ganknow.com/omelettt1101/tip');
 });
 
-test('ปุ่ม custom id รุ่นเดิมถูกเปลี่ยนไปสร้างรายการ Gank เช่นกัน', async () => {
+test('ปุ่ม custom id รุ่นเดิมถูกเปลี่ยนไปสร้างรายการ Gank เมื่อปิด TrueMoney', async () => {
     let reply;
     await interactionCreateEvent.execute({
         isButton: () => true,
@@ -162,33 +115,21 @@ test('ปุ่ม custom id รุ่นเดิมถูกเปลี่ย
     assert.equal(reply.components[0].toJSON().components[0].label, 'เปิดหน้าจ่ายเงิน Gank');
 });
 
-function setTrueMoneyMode(t, mode) {
-    const originalPhone = process.env.PHONE_NUMBER;
-    const originalMode = process.env.TRUEMONEY_MODE;
-    process.env.PHONE_NUMBER = '0000000000';
-    process.env.TRUEMONEY_MODE = mode;
-    t.after(() => {
-        if (originalPhone === undefined) delete process.env.PHONE_NUMBER;
-        else process.env.PHONE_NUMBER = originalPhone;
-        if (originalMode === undefined) delete process.env.TRUEMONEY_MODE;
-        else process.env.TRUEMONEY_MODE = originalMode;
-    });
-}
-
-test('ปุ่มตัวละครให้เลือก Gank หรือซอง TrueMoney เมื่อเปิดรับทั้งสองช่องทาง', async (t) => {
-    setTrueMoneyMode(t, 'auto');
+test('ปุ่มตัวละครให้เลือก Gank หรือซอง TrueMoney พร้อมแจ้งเวลาทำการ 18:00 น. – 24:00 น.', async (t) => {
+    setManualTrueMoneyEnv(t, { mode: 'manual' });
     const reply = t.mock.fn();
     const showModal = t.mock.fn();
     const button = {
         isButton: () => true,
-        user: { id: 'discord-user-with-choice' },
-        guildId: 'guild-1',
+        user: { id: '1481857508229517323' },
+        guildId: '1481857508229517000',
         reply,
         showModal,
     };
 
     await interactionCreateEvent.execute({ ...button, customId: 'buy_yuri' });
     const [menu] = reply.mock.calls[0].arguments;
+    assert.match(menu.content, /18:00 น\. – 24:00 น\./);
     assert.deepEqual(menu.components[0].toJSON().components.map(component => component.custom_id), [
         'pay_gank:buy_yuri', 'pay_truemoney:buy_yuri',
     ]);
@@ -204,93 +145,232 @@ test('ปุ่มตัวละครให้เลือก Gank หรื�
     await interactionCreateEvent.execute({ ...button, customId: 'pay_truemoney:buy_yuri' });
     const modal = showModal.mock.calls[0].arguments[0].toJSON();
     assert.equal(modal.custom_id, 'modal_yuri');
+    assert.match(modal.title, /18:00-24:00/);
     assert.equal(modal.components[0].components[0].custom_id, 'truemoney_link');
 });
 
-test('โหมด verify ให้เฉพาะแอดมินตรวจซองและไม่เรียกรับเงิน', async (t) => {
-    setTrueMoneyMode(t, 'verify');
-    const verify = t.mock.fn(async () => ({ httpOk: true, httpStatus: 200, body: verifyResponse() }));
-    const close = t.mock.fn(async () => {});
-    const page = {
-        setDefaultTimeout() {},
-        setDefaultNavigationTimeout() {},
-        goto: async () => ({ status: () => 200 }),
-        evaluate: verify,
-    };
-    const launch = t.mock.method(chromium, 'launch', async () => ({
-        newContext: async () => ({ newPage: async () => page }),
-        close,
-    }));
-    const submission = {
+test('ส่งลิงก์ซอง TrueMoney เข้าห้องแอดมิน แจ้งเวลาทำการ 18:00 น. – 24:00 น. และกันส่งซองซ้ำ', async (t) => {
+    setManualTrueMoneyEnv(t, { mode: 'manual', reviewChannel: '1500000000000000099' });
+    const buyerId = '1481857508229517323';
+    const send = t.mock.fn(async () => ({ id: '1500000000000000555' }));
+    const editReply = t.mock.fn();
+
+    const makeSubmission = (userId = buyerId) => ({
         isButton: () => false,
         isModalSubmit: () => true,
+        inGuild: () => true,
         customId: 'modal_yuri',
-        user: { id: 'true-money-test-admin' },
+        guildId: '1481857508229517000',
+        guild: {
+            members: {
+                fetch: async () => ({ roles: { add: async () => {} } }),
+                fetchMe: async () => ({
+                    permissions: { has: () => true },
+                    roles: { highest: { comparePositionTo: () => 1 } },
+                }),
+            },
+            roles: { fetch: async () => ({ managed: false }) },
+        },
+        client: {
+            channels: {
+                cache: new Map([['1500000000000000099', { isTextBased: () => true, send }]]),
+                fetch: async () => ({ isTextBased: () => true, send }),
+            },
+        },
+        user: { id: userId, tag: 'buyer#0001' },
         fields: { getTextInputValue: () => 'https://gift.truemoney.com/campaign/?v=AbCdEf123456' },
-        deferReply: t.mock.fn(),
-        editReply: t.mock.fn(),
-    };
+        deferReply: async () => {},
+        editReply,
+    });
 
-    await interactionCreateEvent.execute({ ...submission, memberPermissions: { has: () => false } });
-    assert.equal(launch.mock.callCount(), 0);
-    assert.match(submission.editReply.mock.calls[0].arguments[0], /ยังไม่เปิดสำหรับคุณ/);
+    await interactionCreateEvent.execute(makeSubmission(buyerId));
 
-    await interactionCreateEvent.execute({ ...submission, memberPermissions: { has: () => true } });
-    assert.equal(verify.mock.callCount(), 1);
-    assert.match(verify.mock.calls[0].arguments[1].requestUrl, /\/verify\?/);
-    assert.match(submission.editReply.mock.calls[1].arguments[0], /ตรวจซองคนเดียวได้สำเร็จ/);
-    assert.equal(close.mock.callCount(), 1);
+    assert.equal(send.mock.callCount(), 1);
+    const [reviewPayload] = send.mock.calls[0].arguments;
+    const embed = reviewPayload.embeds[0].toJSON();
+    assert.match(embed.title, /TM-[A-F0-9]{6}/);
+    assert.equal(embed.fields.find(f => f.name === 'ลิงก์ซองอั่งเปา').value, 'https://gift.truemoney.com/campaign/?v=AbCdEf123456');
+
+    const buttons = reviewPayload.components[0].toJSON().components;
+    assert.equal(buttons[0].url, 'https://gift.truemoney.com/campaign/?v=AbCdEf123456');
+    const approveParsed = parseReviewActionCustomId(buttons[1].custom_id);
+    const rejectParsed = parseReviewActionCustomId(buttons[2].custom_id);
+    assert.equal(approveParsed.action, 'approve');
+    assert.equal(approveParsed.buyerUserId, buyerId);
+    assert.equal(approveParsed.configKey, 'buy_yuri');
+    assert.equal(rejectParsed.action, 'reject');
+
+    const [buyerReply] = editReply.mock.calls[0].arguments;
+    assert.match(buyerReply, /18:00 น\. – 24:00 น\./);
+    assert.match(buyerReply, new RegExp(approveParsed.requestCode));
+
+    // อีกบัญชีส่งลิงก์ซองเดิมซ้ำขณะรอตรวจ ต้องถูกปฏิเสธ
+    await interactionCreateEvent.execute(makeSubmission('1481857508229517999'));
+    assert.equal(send.mock.callCount(), 1);
+    assert.match(editReply.mock.calls[1].arguments[0], /ถูกส่งเข้าระบบไปแล้ว/);
 });
 
-test('HTTP 403 หยุดก่อนรับซองและบันทึกขั้นที่ถูกปฏิเสธพร้อม Cloudflare Ray ID', async (t) => {
-    setTrueMoneyMode(t, 'auto');
-    for (const stage of ['campaign', 'verify']) {
-        await t.test(stage, async (subtest) => {
-            const cfRay = 'abcdef1234567890-BKK';
-            const verifyRequest = subtest.mock.fn(async () => ({ httpOk: false, httpStatus: 403, body: null, cfRay }));
-            const grantRole = subtest.mock.fn();
-            const warn = subtest.mock.method(console, 'warn', () => {});
-            subtest.mock.method(chromium, 'launch', async () => ({
-                newContext: async () => ({
-                    newPage: async () => ({
-                        setDefaultTimeout() {},
-                        setDefaultNavigationTimeout() {},
-                        goto: async () => ({
-                            status: () => stage === 'campaign' ? 403 : 200,
-                            headers: () => ({ 'cf-ray': cfRay }),
-                        }),
-                        evaluate: verifyRequest,
-                    }),
+test('แอดมินกดอนุมัติแล้วมอบยศ แจ้ง DM ซ่อนลิงก์ และกันคนไม่ใช่แอดมินหรือกดซ้ำ', async (t) => {
+    setManualTrueMoneyEnv(t, { mode: 'manual' });
+    const buyerId = '1481857508229517323';
+    const adminId = '1481857508229517001';
+    const customId = `tma:A1B2C3:${buyerId}:buy_yuri`;
+
+    const nonAdminReply = t.mock.fn();
+    await interactionCreateEvent.execute({
+        isButton: () => true,
+        inGuild: () => true,
+        customId,
+        memberPermissions: { has: () => false },
+        user: { id: buyerId, tag: 'buyer#0001' },
+        reply: nonAdminReply,
+    });
+    assert.match(nonAdminReply.mock.calls[0].arguments[0].content, /เฉพาะแอดมิน/);
+
+    const grantRole = t.mock.fn(async () => {});
+    const sendDm = t.mock.fn(async () => {});
+    const editMessage = t.mock.fn(async () => {});
+    const editReply = t.mock.fn();
+    const pendingMessage = {
+        id: '1500000000000000555',
+        embeds: [{
+            fields: [
+                { name: 'ผู้ซื้อ', value: `<@${buyerId}>`, inline: false },
+                { name: 'สถานะ', value: '⏳ รอแอดมิน', inline: false },
+                { name: 'ลิงก์ซองอั่งเปา', value: 'https://gift.truemoney.com/campaign/?v=AbCdEf123456', inline: false },
+            ],
+        }],
+        components: [{
+            components: [
+                { customId, disabled: false },
+            ],
+        }],
+        edit: editMessage,
+    };
+
+    await interactionCreateEvent.execute({
+        isButton: () => true,
+        inGuild: () => true,
+        customId,
+        channelId: '1500000000000000001',
+        guildId: '1481857508229517000',
+        memberPermissions: { has: () => true },
+        user: { id: adminId, tag: 'admin#0001' },
+        message: pendingMessage,
+        guild: {
+            members: {
+                fetch: async () => ({ roles: { add: grantRole } }),
+                fetchMe: async () => ({
+                    permissions: { has: () => true },
+                    roles: { highest: { comparePositionTo: () => 1 } },
                 }),
-                close: async () => {},
-            }));
+            },
+            roles: { fetch: async () => ({ id: '1489704389198217367', managed: false }) },
+        },
+        client: {
+            users: { fetch: async () => ({ send: sendDm }) },
+            channels: { cache: new Map(), fetch: async () => null },
+        },
+        deferReply: async () => {},
+        editReply,
+    });
 
-            const editReply = subtest.mock.fn();
-            await interactionCreateEvent.execute({
-                isButton: () => false,
-                isModalSubmit: () => true,
-                inGuild: () => true,
-                customId: 'modal_yuri',
-                guildId: 'guild-1',
-                guild: {
-                    members: {
-                        fetch: async () => ({ roles: { add: grantRole } }),
-                        fetchMe: async () => ({ permissions: { has: () => true }, roles: { highest: { comparePositionTo: () => 1 } } }),
-                    },
-                    roles: { fetch: async () => ({ managed: false }) },
-                },
-                user: { id: `true-money-blocked-${stage}` },
-                fields: { getTextInputValue: () => 'https://gift.truemoney.com/campaign/?v=AbCdEf123456' },
-                deferReply: async () => {},
-                editReply,
-            });
+    assert.equal(grantRole.mock.callCount(), 1);
+    assert.equal(sendDm.mock.callCount(), 1);
+    assert.match(sendDm.mock.calls[0].arguments[0], /TM-A1B2C3/);
+    assert.match(sendDm.mock.calls[0].arguments[0], /ยูริ/);
 
-            assert.equal(verifyRequest.mock.callCount(), stage === 'campaign' ? 0 : 1);
-            if (stage === 'verify') assert.match(verifyRequest.mock.calls[0].arguments[1].requestUrl, /\/verify\?/);
-            assert.equal(grantRole.mock.callCount(), 0);
-            assert.equal(warn.mock.calls[0].arguments[0], `[TrueMoney] HTTP 403 (${stage}, CF-Ray ${cfRay}) — ยังไม่ได้รับซอง`);
-            const [reply] = editReply.mock.calls[0].arguments;
-            assert.match(reply, /HTTP 403.*ยังไม่ได้รับเงิน/);
-        });
-    }
+    const [updatedCard] = editMessage.mock.calls[0].arguments;
+    const updatedEmbed = updatedCard.embeds[0].toJSON();
+    assert.equal(updatedEmbed.fields.find(f => f.name === 'ลิงก์ซองอั่งเปา').value, '🔒 ซ่อนลิงก์หลังดำเนินการเสร็จแล้ว');
+    assert.equal(updatedCard.components[0].toJSON().components[0].disabled, true);
+    assert.match(editReply.mock.calls[0].arguments[0], /มอบยศ/);
+
+    // กดซ้ำบนข้อความที่ปุ่มถูกปิดแล้ว ต้องไม่ให้ยศซ้ำ
+    const duplicateReply = t.mock.fn();
+    await interactionCreateEvent.execute({
+        isButton: () => true,
+        inGuild: () => true,
+        customId,
+        memberPermissions: { has: () => true },
+        user: { id: adminId, tag: 'admin#0001' },
+        message: { components: [{ components: [{ customId: 'tm_done:A1B2C3', disabled: true }] }] },
+        reply: duplicateReply,
+    });
+    assert.equal(grantRole.mock.callCount(), 1);
+    assert.match(duplicateReply.mock.calls[0].arguments[0].content, /ดำเนินการไปแล้ว/);
+});
+
+test('แอดมินกดปฏิเสธและส่งเหตุผล อัปเดตการ์ด ซ่อนลิงก์ และแจ้งลูกค้าทาง DM', async (t) => {
+    setManualTrueMoneyEnv(t, { mode: 'manual' });
+    const buyerId = '1481857508229517323';
+    const adminId = '1481857508229517001';
+    const reviewMessageId = '1500000000000000777';
+
+    const showModal = t.mock.fn();
+    await interactionCreateEvent.execute({
+        isButton: () => true,
+        inGuild: () => true,
+        customId: `tmr:D4E5F6:${buyerId}:buy_yuri`,
+        memberPermissions: { has: () => true },
+        user: { id: adminId, tag: 'admin#0001' },
+        message: {
+            id: reviewMessageId,
+            components: [{ components: [{ customId: `tmr:D4E5F6:${buyerId}:buy_yuri`, disabled: false }] }],
+        },
+        showModal,
+    });
+
+    const rejectModal = showModal.mock.calls[0].arguments[0].toJSON();
+    const parsedModal = parseRejectModalCustomId(rejectModal.custom_id);
+    assert.equal(parsedModal.requestCode, 'TM-D4E5F6');
+    assert.equal(parsedModal.reviewMessageId, reviewMessageId);
+
+    const editMessage = t.mock.fn(async () => {});
+    const sendDm = t.mock.fn(async () => {});
+    const editReply = t.mock.fn();
+
+    await interactionCreateEvent.execute({
+        isButton: () => false,
+        isModalSubmit: () => true,
+        inGuild: () => true,
+        customId: rejectModal.custom_id,
+        channelId: '1500000000000000001',
+        guildId: '1481857508229517000',
+        memberPermissions: { has: () => true },
+        user: { id: adminId, tag: 'admin#0001' },
+        fields: { getTextInputValue: () => 'ยอดเงินในซองไม่ครบ 12 บาท' },
+        channel: {
+            messages: {
+                fetch: async () => ({
+                    id: reviewMessageId,
+                    embeds: [{
+                        fields: [
+                            { name: 'สถานะ', value: '⏳ รอแอดมิน', inline: false },
+                            { name: 'ลิงก์ซองอั่งเปา', value: 'https://gift.truemoney.com/campaign/?v=AbCdEf123456', inline: false },
+                        ],
+                    }],
+                    components: [{ components: [{ customId: `tmr:D4E5F6:${buyerId}:buy_yuri`, disabled: false }] }],
+                    edit: editMessage,
+                }),
+            },
+        },
+        client: {
+            users: { fetch: async () => ({ send: sendDm }) },
+            channels: { cache: new Map(), fetch: async () => null },
+        },
+        deferReply: async () => {},
+        editReply,
+    });
+
+    assert.equal(editMessage.mock.callCount(), 1);
+    const [updatedCard] = editMessage.mock.calls[0].arguments;
+    const updatedEmbed = updatedCard.embeds[0].toJSON();
+    assert.equal(updatedEmbed.fields.find(f => f.name === 'ลิงก์ซองอั่งเปา').value, '🔒 ซ่อนลิงก์หลังดำเนินการเสร็จแล้ว');
+    assert.equal(updatedEmbed.fields.find(f => f.name === 'เหตุผลที่ปฏิเสธ').value, 'ยอดเงินในซองไม่ครบ 12 บาท');
+    assert.equal(updatedCard.components[0].toJSON().components[0].disabled, true);
+
+    assert.equal(sendDm.mock.callCount(), 1);
+    assert.match(sendDm.mock.calls[0].arguments[0], /ยอดเงินในซองไม่ครบ 12 บาท/);
+    assert.match(editReply.mock.calls[0].arguments[0], /ปฏิเสธรายการ/);
 });

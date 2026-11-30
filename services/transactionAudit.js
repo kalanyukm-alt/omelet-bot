@@ -2,9 +2,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 async function writeTransactionAudit(record) {
-    const auditDirectory = path.join(__dirname, '..', 'data');
-    const auditPath = path.join(auditDirectory, 'transactions.jsonl');
-    await fs.mkdir(auditDirectory, { recursive: true });
+    const auditPath = process.env.TRANSACTION_AUDIT_PATH
+        ? path.resolve(process.env.TRANSACTION_AUDIT_PATH)
+        : path.join(__dirname, '..', 'data', 'transactions.jsonl');
+    await fs.mkdir(path.dirname(auditPath), { recursive: true });
     await fs.appendFile(
         auditPath,
         `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`,

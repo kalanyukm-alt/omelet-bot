@@ -2,13 +2,13 @@ const {
     ActionRowBuilder,
     ButtonBuilder,
     ButtonStyle,
+    EmbedBuilder,
     ModalBuilder,
     TextInputBuilder,
     TextInputStyle,
     MessageFlags,
     PermissionFlagsBits,
 } = require('discord.js');
-const { chromium } = require('playwright');
 const crypto = require('node:crypto');
 const { recordTransactionAudit } = require('../services/transactionAudit');
 const { formatDiscordIdentity, sendLog } = require('../services/discordLog');
@@ -67,19 +67,27 @@ const ROLE_CONFIG = {
     buy_yada: { modalId: 'modal_yada', title: 'โดเนทให้ ญาดา (55 บาท)', roleId: '1548110478683807794', roleName: 'ญาดา', amount: 55 }, // ❤️ เพิ่มของ ญาดา เรียบร้อย!
 }; 
 
-const MODAL_TO_CONFIG = Object.fromEntries(
-    Object.values(ROLE_CONFIG).map(config => [config.modalId, config])
+const MODAL_TO_ENTRY = Object.fromEntries(
+    Object.entries(ROLE_CONFIG).map(([configKey, config]) => [config.modalId, { configKey, config }])
 );
 
+const DEFAULT_SERVICE_HOURS = '18:00 น. – 24:00 น.';
+const DEFAULT_REJECT_REASON = 'ซองไม่ผ่านการตรวจสอบ (ยอดไม่ครบ / ซองถูกใช้ไปแล้ว / ไม่ใช่ซองแบบคนเดียว)';
 const USER_COOLDOWN_MS = 15_000;
-const MAX_CONCURRENT_PAYMENTS = 2;
-const TRUE_MONEY_REQUEST_TIMEOUT_MS = 15_000;
+const MAX_TRACKED_VOUCHERS = 5_000;
 const TRUE_MONEY_BUTTON_PREFIX = 'pay_truemoney:';
 const GANK_BUTTON_PREFIX = 'pay_gank:';
+const APPROVE_BUTTON_PREFIX = 'tma:';
+const REJECT_BUTTON_PREFIX = 'tmr:';
+const REJECT_MODAL_PREFIX = 'tmrm:';
+const REQUEST_ID_PATTERN = /^[A-F0-9]{6}$/;
+const DISCORD_ID_PATTERN = /^\d{17,22}$/;
+
 const activeUsers = new Set();
-const activeVouchers = new Set();
+const activeReviewActions = new Set();
+const submittedVouchers = new Map();
+const requestFingerprints = new Map();
 const userCooldowns = new Map();
-let activePaymentCount = 0;
 
 function parseTrueMoneyLink(value) {
     if (typeof value !== 'string' || value.length > 300) return null;
@@ -105,100 +113,36 @@ function parseTrueMoneyLink(value) {
     }
 }
 
-function parseBahtToSatang(raw) {
-    if (typeof raw !== 'string' && typeof raw !== 'number') return null;
-    const value = String(raw).trim();
-    if (!/^\d+(?:\.\d{1,2})?$/.test(value)) return null;
-
-    const [bahtPart, satangPart = ''] = value.split('.');
-    const satang = (Number(bahtPart) * 100) + Number(satangPart.padEnd(2, '0'));
-    return Number.isSafeInteger(satang) && satang > 0 ? satang : null;
+function getTrueMoneyReviewChannelId() {
+    const channelId = (process.env.TRUEMONEY_REVIEW_CHANNEL || process.env.LOG_CHANNEL || '').trim();
+    return channelId || null;
 }
 
-function formatSatang(satang) {
-    return (satang / 100).toLocaleString('th-TH', {
-        minimumFractionDigits: satang % 100 === 0 ? 0 : 2,
-        maximumFractionDigits: 2,
-    });
+function getTrueMoneyServiceHours() {
+    const configured = (process.env.TRUEMONEY_SERVICE_HOURS ?? '').trim();
+    return configured || DEFAULT_SERVICE_HOURS;
 }
 
-function readRecipientCount(data) {
-    const raw = data?.voucher?.member
-        ?? data?.voucher?.member_count
-        ?? data?.voucher?.recipient_count
-        ?? data?.voucher_profile?.member
-        ?? data?.member
-        ?? null;
-
-    if (Array.isArray(raw)) return raw.length;
-    if (typeof raw !== 'string' && typeof raw !== 'number') return null;
-    const count = Number(raw);
-    return Number.isInteger(count) && count > 0 ? count : null;
+function getTrueMoneyMode() {
+    const rawMode = (process.env.TRUEMONEY_MODE ?? '').trim().toLowerCase();
+    if (!rawMode || ['off', 'false', 'disabled'].includes(rawMode)) return null;
+    if (!getTrueMoneyReviewChannelId()) return null;
+    if (['manual', 'auto', 'verify', 'on', 'true'].includes(rawMode)) return 'manual';
+    return null;
 }
 
-function inspectVerifiedVoucher(verifyData, requiredSatang) {
-    const verifyCode = verifyData?.status?.code;
-    if (verifyCode !== 'SUCCESS') {
-        return { ok: false, step: 'verify_failed', code: verifyCode ?? 'UNKNOWN' };
-    }
-
-    const data = verifyData?.data;
-    const recipientCount = readRecipientCount(data);
-    if (recipientCount === null) {
-        return { ok: false, step: 'cannot_verify_recipient_count' };
-    }
-    if (recipientCount !== 1) {
-        return { ok: false, step: 'multi_recipient', recipientCount };
-    }
-
-    const rawAmount = data?.voucher?.amount_baht
-        ?? data?.voucher_profile?.amount_baht
-        ?? data?.amount_baht
-        ?? data?.voucher?.amount
-        ?? null;
-    const amountSatang = parseBahtToSatang(rawAmount);
-
-    if (amountSatang === null) {
-        return { ok: false, step: 'cannot_read_amount' };
-    }
-    if (amountSatang < requiredSatang) {
-        return { ok: false, step: 'insufficient', amountSatang };
-    }
-
-    return { ok: true, amountSatang, recipientCount };
+function isReviewAdmin(interaction) {
+    return Boolean(
+        interaction.inGuild?.()
+        && (
+            interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)
+            || interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)
+        )
+    );
 }
 
-function inspectRedeemedVoucher(redeemData, verifiedAmountSatang, requiredSatang) {
-    const code = redeemData?.status?.code ?? 'UNKNOWN';
-    if (code !== 'SUCCESS') {
-        return { ok: false, step: 'redeem_failed', code };
-    }
-
-    const data = redeemData?.data;
-    const rawActualAmount = data?.my_ticket?.amount_baht
-        ?? data?.ticket?.amount_baht
-        ?? data?.redeemed_amount_baht
-        ?? data?.amount_baht
-        ?? data?.voucher?.redeemed_amount_baht
-        ?? null;
-    const parsedActualAmount = rawActualAmount === null ? null : parseBahtToSatang(rawActualAmount);
-    const actualAmountSatang = parsedActualAmount ?? verifiedAmountSatang;
-
-    if (actualAmountSatang < requiredSatang) {
-        return {
-            ok: false,
-            step: 'redeemed_below_minimum',
-            code,
-            amountSatang: actualAmountSatang,
-        };
-    }
-
-    return {
-        ok: true,
-        code,
-        amountSatang: actualAmountSatang,
-        amountSource: parsedActualAmount === null ? 'verified_single_recipient' : 'redeem_response',
-    };
+function voucherFingerprint(voucherHash) {
+    return crypto.createHash('sha256').update(voucherHash).digest('hex');
 }
 
 function pruneCooldowns(now) {
@@ -208,7 +152,16 @@ function pruneCooldowns(now) {
     }
 }
 
-function acquirePaymentSlot(userId, voucherHash, now = Date.now()) {
+function pruneVoucherTracking() {
+    while (submittedVouchers.size > MAX_TRACKED_VOUCHERS) {
+        const oldestKey = submittedVouchers.keys().next().value;
+        const entry = submittedVouchers.get(oldestKey);
+        submittedVouchers.delete(oldestKey);
+        if (entry?.requestCode) requestFingerprints.delete(entry.requestCode);
+    }
+}
+
+function acquireSubmissionSlot(userId, fingerprint, now = Date.now()) {
     pruneCooldowns(now);
     const lastStartedAt = userCooldowns.get(userId);
 
@@ -220,93 +173,98 @@ function acquirePaymentSlot(userId, voucherHash, now = Date.now()) {
             retryAfterSeconds: Math.ceil((USER_COOLDOWN_MS - (now - lastStartedAt)) / 1_000),
         };
     }
-    if (activeVouchers.has(voucherHash)) return { ok: false, reason: 'voucher_busy' };
-    if (activePaymentCount >= MAX_CONCURRENT_PAYMENTS) return { ok: false, reason: 'system_busy' };
+
+    const existingVoucher = submittedVouchers.get(fingerprint);
+    if (existingVoucher && existingVoucher.status !== 'rejected') {
+        return { ok: false, reason: 'duplicate_voucher', requestCode: existingVoucher.requestCode };
+    }
 
     userCooldowns.set(userId, now);
     activeUsers.add(userId);
-    activeVouchers.add(voucherHash);
-    activePaymentCount += 1;
     return { ok: true };
 }
 
-function releasePaymentSlot(userId, voucherHash) {
+function releaseSubmissionSlot(userId) {
     activeUsers.delete(userId);
-    activeVouchers.delete(voucherHash);
-    activePaymentCount = Math.max(0, activePaymentCount - 1);
 }
 
-async function getFulfillmentTarget(interaction, config) {
-    if (!interaction.inGuild() || !interaction.guild) {
+function trackSubmittedVoucher(fingerprint, requestCode) {
+    submittedVouchers.set(fingerprint, { requestCode, status: 'pending' });
+    requestFingerprints.set(requestCode, fingerprint);
+    pruneVoucherTracking();
+}
+
+function markTrackedVoucherStatus(requestCode, status) {
+    const fingerprint = requestFingerprints.get(requestCode);
+    if (!fingerprint) return;
+    const entry = submittedVouchers.get(fingerprint);
+    if (entry) entry.status = status;
+}
+
+async function getFulfillmentTarget(guild, userId, config) {
+    if (!guild) {
         return { ok: false, message: '❌ ระบบรับซองได้เฉพาะในเซิร์ฟเวอร์ Discord เท่านั้นครับ' };
     }
 
-    const [member, role, botMember] = await Promise.all([
-        interaction.guild.members.fetch(interaction.user.id),
-        interaction.guild.roles.fetch(config.roleId),
-        interaction.guild.members.fetchMe(),
+    let member;
+    try {
+        member = await guild.members.fetch(userId);
+    } catch {
+        return { ok: false, message: `❌ ไม่พบสมาชิก <@${userId}> ในเซิร์ฟเวอร์ (อาจออกจากเซิร์ฟเวอร์ไปแล้ว)` };
+    }
+
+    const [role, botMember] = await Promise.all([
+        guild.roles.fetch(config.roleId),
+        guild.members.me ? Promise.resolve(guild.members.me) : guild.members.fetchMe(),
     ]);
 
     if (!role) {
-        return { ok: false, message: '❌ ยังไม่พบยศนี้ในเซิร์ฟเวอร์ ระบบยังไม่ได้รับเงิน กรุณาแจ้งแอดมินครับ' };
+        return { ok: false, message: '❌ ยังไม่พบยศนี้ในเซิร์ฟเวอร์ กรุณาแจ้งแอดมินครับ' };
     }
     if (
         role.managed ||
         !botMember.permissions.has(PermissionFlagsBits.ManageRoles) ||
         botMember.roles.highest.comparePositionTo(role) <= 0
     ) {
-        return { ok: false, message: '❌ บอทยังไม่สามารถมอบยศนี้ได้ ระบบยังไม่ได้รับเงิน กรุณาแจ้งแอดมินให้ตรวจสิทธิ์และลำดับยศครับ' };
+        return { ok: false, message: '❌ บอทยังไม่สามารถมอบยศนี้ได้ กรุณาแจ้งแอดมินให้ตรวจสิทธิ์และลำดับยศครับ' };
     }
 
     return { ok: true, member, role };
 }
 
-function voucherFingerprint(voucherHash) {
-    return crypto.createHash('sha256').update(voucherHash).digest('hex');
+async function notifyUser(client, userId, content) {
+    try {
+        const user = await client.users.fetch(userId);
+        await user.send(content);
+        return true;
+    } catch {
+        return false;
+    }
 }
 
-async function fetchJsonInsidePage(page, url, options = {}) {
-    return page.evaluate(async ({ requestUrl, requestOptions, timeoutMs }) => {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-            const response = await fetch(requestUrl, {
-                ...requestOptions,
-                mode: 'same-origin',
-                redirect: 'error',
-                signal: controller.signal,
-            });
-            const cfRay = response.status === 403 ? response.headers.get('cf-ray') : null;
-            const text = await response.text();
-            let body;
-            try {
-                body = JSON.parse(text);
-            } catch {
-                return { httpOk: false, httpStatus: response.status, invalidJson: true, cfRay, body: null };
-            }
-            return { httpOk: response.ok, httpStatus: response.status, invalidJson: false, cfRay, body };
-        } finally {
-            clearTimeout(timeout);
-        }
-    }, { requestUrl: url, requestOptions: options, timeoutMs: TRUE_MONEY_REQUEST_TIMEOUT_MS });
+async function sendSeparateLogIfNeeded(client, reviewChannelId, content) {
+    const logChannelId = (process.env.LOG_CHANNEL ?? '').trim();
+    if (!logChannelId || logChannelId === reviewChannelId) return;
+    await sendLog(client, content);
 }
 
-function getTrueMoneyMode(interaction) {
-    if (!/^0\d{9}$/.test(process.env.PHONE_NUMBER ?? '')) return null;
-    const mode = process.env.TRUEMONEY_MODE;
-    if (mode === 'auto') return mode;
-    if (mode === 'verify' && interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return mode;
-    return null;
-}
+function buildTrueMoneyModal(config) {
+    const serviceHours = getTrueMoneyServiceHours();
+    const baseTitle = `ซอง TrueMoney • ${config.amount} บาท`;
+    const compactHours = serviceHours.replace(/\s*น\.\s*/g, '').replace(/\s*[–-]\s*/g, '-').trim();
+    const titledWithHours = `${baseTitle} (${compactHours})`;
+    const title = titledWithHours.length <= 45 ? titledWithHours : baseTitle.slice(0, 45);
 
-function buildTrueMoneyModal(config, mode) {
     const modal = new ModalBuilder()
         .setCustomId(config.modalId)
-        .setTitle(`${mode === 'verify' ? 'ตรวจซอง TrueMoney' : 'ซอง TrueMoney'} • ${config.amount} บาท`);
+        .setTitle(title);
+
+    const labelWithHours = `วางลิงก์ซอง (แอดมินตรวจ ${compactHours})`;
+    const label = labelWithHours.length <= 45 ? labelWithHours : 'วางลิงก์ซองอั่งเปา TrueMoney ที่นี่';
 
     const linkInput = new TextInputBuilder()
         .setCustomId('truemoney_link')
-        .setLabel('วางลิงก์ซองอั่งเปา TrueMoney ที่นี่')
+        .setLabel(label)
         .setStyle(TextInputStyle.Short)
         .setPlaceholder('https://gift.truemoney.com/campaign/?v=...')
         .setMaxLength(300)
@@ -316,11 +274,356 @@ function buildTrueMoneyModal(config, mode) {
     return modal;
 }
 
+function buildReviewEmbed({ requestCode, buyerUserId, discordIdentity, config, voucherUrl, serviceHours }) {
+    return new EmbedBuilder()
+        .setColor('#ff8c00')
+        .setTitle(`🟠 คำขอตรวจซอง TrueMoney • ${requestCode}`)
+        .addFields(
+            { name: 'ผู้ซื้อ', value: `<@${buyerUserId}>\n${discordIdentity}`, inline: false },
+            { name: 'ตัวละคร / ยศ', value: `**${config.roleName}** (<@&${config.roleId}>)`, inline: true },
+            { name: 'ยอดที่ต้องได้รับ', value: `**${config.amount} บาท** (ซองแบบคนเดียว)`, inline: true },
+            { name: 'สถานะ', value: `⏳ รอแอดมินกดรับซองและตรวจสอบ (${serviceHours})`, inline: false },
+            { name: 'ลิงก์ซองอั่งเปา', value: voucherUrl, inline: false },
+        )
+        .setFooter({ text: 'เปิดลิงก์กดรับซองด้วยตัวเองก่อน แล้วค่อยกดปุ่มอนุมัติหรือปฏิเสธด้านล่าง' })
+        .setTimestamp();
+}
+
+function buildReviewActionRow({ shortId, buyerUserId, configKey, voucherUrl }) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setStyle(ButtonStyle.Link)
+            .setLabel('เปิดหน้าซอง TrueMoney')
+            .setEmoji('🔗')
+            .setURL(voucherUrl),
+        new ButtonBuilder()
+            .setCustomId(`${APPROVE_BUTTON_PREFIX}${shortId}:${buyerUserId}:${configKey}`)
+            .setLabel('รับเงินแล้ว / มอบยศ')
+            .setEmoji('✅')
+            .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+            .setCustomId(`${REJECT_BUTTON_PREFIX}${shortId}:${buyerUserId}:${configKey}`)
+            .setLabel('ปฏิเสธ')
+            .setEmoji('❌')
+            .setStyle(ButtonStyle.Danger),
+    );
+}
+
+function buildCompletedReviewEmbed(existingEmbed, { requestCode, buyerUserId, config, reviewerId, approved, reason }) {
+    const statusText = approved
+        ? `✅ อนุมัติและมอบยศแล้วโดย <@${reviewerId}>`
+        : `❌ ปฏิเสธโดย <@${reviewerId}>`;
+
+    const existingFields = Array.isArray(existingEmbed?.fields) ? existingEmbed.fields : [];
+    const fields = existingFields.length > 0
+        ? existingFields.map(field => {
+            if (field.name === 'สถานะ') return { name: field.name, value: statusText, inline: Boolean(field.inline) };
+            if (field.name === 'ลิงก์ซองอั่งเปา') return { name: field.name, value: '🔒 ซ่อนลิงก์หลังดำเนินการเสร็จแล้ว', inline: Boolean(field.inline) };
+            return { name: field.name, value: field.value, inline: Boolean(field.inline) };
+        })
+        : [
+            { name: 'ผู้ซื้อ', value: `<@${buyerUserId}>`, inline: false },
+            { name: 'ตัวละคร / ยศ', value: `**${config.roleName}** (<@&${config.roleId}>)`, inline: true },
+            { name: 'ยอดที่ต้องได้รับ', value: `**${config.amount} บาท**`, inline: true },
+            { name: 'สถานะ', value: statusText, inline: false },
+        ];
+
+    if (!approved && reason) {
+        fields.push({ name: 'เหตุผลที่ปฏิเสธ', value: reason, inline: false });
+    }
+
+    return new EmbedBuilder()
+        .setColor(approved ? '#2ecc71' : '#e74c3c')
+        .setTitle(`${approved ? '🟢' : '🔴'} คำขอตรวจซอง TrueMoney • ${requestCode}`)
+        .setFields(fields)
+        .setFooter({ text: approved ? 'อนุมัติและมอบยศเรียบร้อยแล้ว' : 'ปฏิเสธรายการเรียบร้อยแล้ว' })
+        .setTimestamp();
+}
+
+function buildCompletedActionRow(shortId, approved) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`tm_done:${shortId}`)
+            .setLabel(approved ? 'อนุมัติแล้ว' : 'ปฏิเสธแล้ว')
+            .setEmoji(approved ? '✅' : '❌')
+            .setStyle(approved ? ButtonStyle.Success : ButtonStyle.Danger)
+            .setDisabled(true),
+    );
+}
+
+function buildRejectReasonModal({ shortId, requestCode, buyerUserId, reviewMessageId, configKey }) {
+    const modal = new ModalBuilder()
+        .setCustomId(`${REJECT_MODAL_PREFIX}${shortId}:${buyerUserId}:${reviewMessageId}:${configKey}`)
+        .setTitle(`ปฏิเสธซอง • ${requestCode}`);
+
+    const reasonInput = new TextInputBuilder()
+        .setCustomId('reject_reason')
+        .setLabel('เหตุผลที่ปฏิเสธ (ไม่ใส่ก็ได้)')
+        .setStyle(TextInputStyle.Paragraph)
+        .setPlaceholder('เช่น ยอดเงินไม่ครบ / ซองถูกใช้ไปแล้ว / ไม่ใช่ซองแบบคนเดียว')
+        .setMaxLength(300)
+        .setRequired(false);
+
+    modal.addComponents(new ActionRowBuilder().addComponents(reasonInput));
+    return modal;
+}
+
+function parseReviewActionCustomId(customId) {
+    let action = null;
+    let payload = '';
+    if (customId.startsWith(APPROVE_BUTTON_PREFIX)) {
+        action = 'approve';
+        payload = customId.slice(APPROVE_BUTTON_PREFIX.length);
+    } else if (customId.startsWith(REJECT_BUTTON_PREFIX)) {
+        action = 'reject';
+        payload = customId.slice(REJECT_BUTTON_PREFIX.length);
+    } else {
+        return null;
+    }
+
+    const parts = payload.split(':');
+    if (parts.length !== 3) return null;
+    const [shortId, buyerUserId, configKey] = parts;
+    if (!REQUEST_ID_PATTERN.test(shortId) || !DISCORD_ID_PATTERN.test(buyerUserId) || !Object.hasOwn(ROLE_CONFIG, configKey)) {
+        return null;
+    }
+
+    return { action, shortId, requestCode: `TM-${shortId}`, buyerUserId, configKey, config: ROLE_CONFIG[configKey] };
+}
+
+function parseRejectModalCustomId(customId) {
+    if (!customId.startsWith(REJECT_MODAL_PREFIX)) return null;
+    const parts = customId.slice(REJECT_MODAL_PREFIX.length).split(':');
+    if (parts.length !== 4) return null;
+    const [shortId, buyerUserId, reviewMessageId, configKey] = parts;
+    if (
+        !REQUEST_ID_PATTERN.test(shortId)
+        || !DISCORD_ID_PATTERN.test(buyerUserId)
+        || !DISCORD_ID_PATTERN.test(reviewMessageId)
+        || !Object.hasOwn(ROLE_CONFIG, configKey)
+    ) {
+        return null;
+    }
+
+    return { shortId, requestCode: `TM-${shortId}`, buyerUserId, reviewMessageId, configKey, config: ROLE_CONFIG[configKey] };
+}
+
+function isReviewMessageCompleted(message) {
+    if (!message?.components?.length) return false;
+    for (const row of message.components) {
+        const components = row.components ?? [];
+        for (const component of components) {
+            const id = component.customId ?? component.custom_id ?? '';
+            if ((id.startsWith(APPROVE_BUTTON_PREFIX) || id.startsWith(REJECT_BUTTON_PREFIX)) && !component.disabled) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+async function handleApproveReview(interaction, reviewAction) {
+    if (!isReviewAdmin(interaction)) {
+        return await interaction.reply({
+            flags: MessageFlags.Ephemeral,
+            content: '❌ ปุ่มนี้ใช้ได้เฉพาะแอดมินเซิร์ฟเวอร์ครับ',
+        });
+    }
+
+    if (isReviewMessageCompleted(interaction.message)) {
+        return await interaction.reply({
+            flags: MessageFlags.Ephemeral,
+            content: `⚠️ รายการ **${reviewAction.requestCode}** ถูกดำเนินการไปแล้วครับ`,
+        });
+    }
+
+    if (activeReviewActions.has(reviewAction.requestCode)) {
+        return await interaction.reply({
+            flags: MessageFlags.Ephemeral,
+            content: `⏳ รายการ **${reviewAction.requestCode}** กำลังถูกดำเนินการอยู่ครับ`,
+        });
+    }
+
+    activeReviewActions.add(reviewAction.requestCode);
+    try {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        const target = await getFulfillmentTarget(interaction.guild, reviewAction.buyerUserId, reviewAction.config);
+        if (!target.ok) {
+            await interaction.editReply(target.message);
+            return;
+        }
+
+        await target.member.roles.add(
+            target.role,
+            `Manual TrueMoney voucher ${reviewAction.requestCode} approved by ${interaction.user.tag ?? interaction.user.username}`,
+        );
+
+        markTrackedVoucherStatus(reviewAction.requestCode, 'approved');
+        await recordTransactionAudit({
+            status: 'manual_approved',
+            requestCode: reviewAction.requestCode,
+            voucherFingerprint: requestFingerprints.get(reviewAction.requestCode) ?? null,
+            discordUserId: reviewAction.buyerUserId,
+            guildId: interaction.guildId,
+            roleId: reviewAction.config.roleId,
+            roleName: reviewAction.config.roleName,
+            expectedAmountSatang: reviewAction.config.amount * 100,
+            reviewedBy: interaction.user.id,
+        });
+
+        const completedEmbed = buildCompletedReviewEmbed(interaction.message?.embeds?.[0], {
+            requestCode: reviewAction.requestCode,
+            buyerUserId: reviewAction.buyerUserId,
+            config: reviewAction.config,
+            reviewerId: interaction.user.id,
+            approved: true,
+        });
+        await interaction.message?.edit?.({
+            embeds: [completedEmbed],
+            components: [buildCompletedActionRow(reviewAction.shortId, true)],
+        }).catch(error => console.error('[WARN] อัปเดตข้อความตรวจซองไม่สำเร็จ:', error.message));
+
+        const dmSent = await notifyUser(
+            interaction.client,
+            reviewAction.buyerUserId,
+            `✅ แอดมินตรวจสอบซอง TrueMoney รหัส **${reviewAction.requestCode}** เรียบร้อยแล้ว และมอบยศ **${reviewAction.config.roleName}** ให้คุณแล้วครับ 🎉`,
+        );
+
+        await sendSeparateLogIfNeeded(
+            interaction.client,
+            interaction.channelId,
+            `🟢 **[TrueMoney อนุมัติแล้ว]** ผู้ซื้อ: <@${reviewAction.buyerUserId}> | ยศ: **${reviewAction.config.roleName}** (${reviewAction.config.amount} บาท) | รหัส: \`${reviewAction.requestCode}\` | แอดมิน: ${formatDiscordIdentity(interaction.user)}`,
+        );
+
+        const dmNote = dmSent ? '' : '\n*(หมายเหตุ: ส่ง DM แจ้งลูกค้าไม่ได้ แต่ได้มอบยศให้เรียบร้อยแล้ว)*';
+        await interaction.editReply(`✅ มอบยศ **${reviewAction.config.roleName}** ให้ <@${reviewAction.buyerUserId}> เรียบร้อยแล้วครับ (รหัส \`${reviewAction.requestCode}\`)${dmNote}`);
+    } catch (error) {
+        console.error('[ERROR] manual TrueMoney approve:', error.message);
+        await interaction.editReply(`❌ มอบยศไม่สำเร็จ: ${error.message}`).catch(() => {});
+    } finally {
+        activeReviewActions.delete(reviewAction.requestCode);
+    }
+}
+
+async function handleRejectModalSubmit(interaction, rejectInfo) {
+    if (!isReviewAdmin(interaction)) {
+        return await interaction.reply({
+            flags: MessageFlags.Ephemeral,
+            content: '❌ คำสั่งนี้ใช้ได้เฉพาะแอดมินเซิร์ฟเวอร์ครับ',
+        });
+    }
+
+    if (activeReviewActions.has(rejectInfo.requestCode)) {
+        return await interaction.reply({
+            flags: MessageFlags.Ephemeral,
+            content: `⏳ รายการ **${rejectInfo.requestCode}** กำลังถูกดำเนินการอยู่ครับ`,
+        });
+    }
+
+    activeReviewActions.add(rejectInfo.requestCode);
+    try {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        const rawReason = interaction.fields.getTextInputValue('reject_reason')?.trim() ?? '';
+        const reason = rawReason || DEFAULT_REJECT_REASON;
+
+        let reviewMessage = null;
+        if (interaction.channel?.messages?.fetch) {
+            reviewMessage = await interaction.channel.messages.fetch(rejectInfo.reviewMessageId).catch(() => null);
+        }
+
+        if (isReviewMessageCompleted(reviewMessage)) {
+            await interaction.editReply(`⚠️ รายการ **${rejectInfo.requestCode}** ถูกดำเนินการไปแล้วครับ`);
+            return;
+        }
+
+        markTrackedVoucherStatus(rejectInfo.requestCode, 'rejected');
+        await recordTransactionAudit({
+            status: 'manual_rejected',
+            requestCode: rejectInfo.requestCode,
+            voucherFingerprint: requestFingerprints.get(rejectInfo.requestCode) ?? null,
+            discordUserId: rejectInfo.buyerUserId,
+            guildId: interaction.guildId,
+            roleId: rejectInfo.config.roleId,
+            roleName: rejectInfo.config.roleName,
+            expectedAmountSatang: rejectInfo.config.amount * 100,
+            reason,
+            reviewedBy: interaction.user.id,
+        });
+
+        if (reviewMessage?.edit) {
+            const completedEmbed = buildCompletedReviewEmbed(reviewMessage.embeds?.[0], {
+                requestCode: rejectInfo.requestCode,
+                buyerUserId: rejectInfo.buyerUserId,
+                config: rejectInfo.config,
+                reviewerId: interaction.user.id,
+                approved: false,
+                reason,
+            });
+            await reviewMessage.edit({
+                embeds: [completedEmbed],
+                components: [buildCompletedActionRow(rejectInfo.shortId, false)],
+            }).catch(error => console.error('[WARN] อัปเดตข้อความปฏิเสธซองไม่สำเร็จ:', error.message));
+        }
+
+        const dmSent = await notifyUser(
+            interaction.client,
+            rejectInfo.buyerUserId,
+            `❌ ซอง TrueMoney รหัส **${rejectInfo.requestCode}** สำหรับยศ **${rejectInfo.config.roleName}** ไม่ผ่านการตรวจสอบครับ\nเหตุผล: **${reason}**\nหากมีข้อสงสัยกรุณาติดต่อแอดมินพร้อมรหัส **${rejectInfo.requestCode}** ครับ`,
+        );
+
+        await sendSeparateLogIfNeeded(
+            interaction.client,
+            interaction.channelId,
+            `🔴 **[TrueMoney ปฏิเสธแล้ว]** ผู้ซื้อ: <@${rejectInfo.buyerUserId}> | ยศ: **${rejectInfo.config.roleName}** (${rejectInfo.config.amount} บาท) | รหัส: \`${rejectInfo.requestCode}\` | เหตุผล: ${reason} | แอดมิน: ${formatDiscordIdentity(interaction.user)}`,
+        );
+
+        const dmNote = dmSent ? '' : '\n*(หมายเหตุ: ส่ง DM แจ้งลูกค้าไม่ได้ ลูกค้าอาจปิด DM ไว้)*';
+        await interaction.editReply(`❌ ปฏิเสธรายการ **${rejectInfo.requestCode}** ของ <@${rejectInfo.buyerUserId}> เรียบร้อยแล้วครับ${dmNote}`);
+    } catch (error) {
+        console.error('[ERROR] manual TrueMoney reject:', error.message);
+        await interaction.editReply(`❌ บันทึกการปฏิเสธไม่สำเร็จ: ${error.message}`).catch(() => {});
+    } finally {
+        activeReviewActions.delete(rejectInfo.requestCode);
+    }
+}
+
 module.exports = {
     name: 'interactionCreate',
     async execute(interaction) {
         if (interaction.isButton()) {
             const { customId } = interaction;
+
+            const reviewAction = parseReviewActionCustomId(customId);
+            if (reviewAction) {
+                if (reviewAction.action === 'approve') {
+                    return await handleApproveReview(interaction, reviewAction);
+                }
+
+                if (!isReviewAdmin(interaction)) {
+                    return await interaction.reply({
+                        flags: MessageFlags.Ephemeral,
+                        content: '❌ ปุ่มนี้ใช้ได้เฉพาะแอดมินเซิร์ฟเวอร์ครับ',
+                    });
+                }
+
+                if (isReviewMessageCompleted(interaction.message)) {
+                    return await interaction.reply({
+                        flags: MessageFlags.Ephemeral,
+                        content: `⚠️ รายการ **${reviewAction.requestCode}** ถูกดำเนินการไปแล้วครับ`,
+                    });
+                }
+
+                return await interaction.showModal(buildRejectReasonModal({
+                    shortId: reviewAction.shortId,
+                    requestCode: reviewAction.requestCode,
+                    buyerUserId: reviewAction.buyerUserId,
+                    reviewMessageId: interaction.message.id,
+                    configKey: reviewAction.configKey,
+                }));
+            }
+
             const gankRequested = customId.startsWith(GANK_BUTTON_PREFIX);
             const trueMoneyRequested = customId.startsWith(TRUE_MONEY_BUTTON_PREFIX);
             const prefix = gankRequested ? GANK_BUTTON_PREFIX : trueMoneyRequested ? TRUE_MONEY_BUTTON_PREFIX : '';
@@ -328,16 +631,17 @@ module.exports = {
             if (!Object.hasOwn(ROLE_CONFIG, configKey)) return;
 
             const config = ROLE_CONFIG[configKey];
-            const mode = getTrueMoneyMode(interaction);
+            const mode = getTrueMoneyMode();
             if (gankRequested || !mode) {
                 const reply = await createPendingGankOrder(interaction, configKey, config);
                 return await interaction.reply(reply);
             }
 
             if (trueMoneyRequested || !isGankConfigured()) {
-                return await interaction.showModal(buildTrueMoneyModal(config, mode));
+                return await interaction.showModal(buildTrueMoneyModal(config));
             }
 
+            const serviceHours = getTrueMoneyServiceHours();
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
                     .setCustomId(`${GANK_BUTTON_PREFIX}${configKey}`)
@@ -350,7 +654,12 @@ module.exports = {
                     .setStyle(ButtonStyle.Secondary),
             );
             return await interaction.reply({
-                content: `เลือกวิธีชำระสำหรับ **${config.roleName} — ${config.amount} บาท**`,
+                content: [
+                    `เลือกวิธีชำระสำหรับ **${config.roleName} — ${config.amount} บาท**`,
+                    '',
+                    '• **จ่ายผ่าน Gank** — ตรวจยอดและมอบยศให้อัตโนมัติทันที',
+                    `• **จ่ายด้วย TrueMoney (ซองอั่งเปา)** — แอดมินกดรับซองและมอบยศให้ในช่วงเวลา **${serviceHours}**`,
+                ].join('\n'),
                 flags: MessageFlags.Ephemeral,
                 components: [row],
             });
@@ -358,235 +667,141 @@ module.exports = {
 
         // ─── กรอก Modal → ประมวลผล ───
         if (!interaction.isModalSubmit()) return;
-        const discordIdentity = formatDiscordIdentity(interaction.user);
 
-        if (!Object.hasOwn(MODAL_TO_CONFIG, interaction.customId)) return;
-        const config = MODAL_TO_CONFIG[interaction.customId];
+        const rejectInfo = parseRejectModalCustomId(interaction.customId);
+        if (rejectInfo) {
+            return await handleRejectModalSubmit(interaction, rejectInfo);
+        }
+
+        if (!Object.hasOwn(MODAL_TO_ENTRY, interaction.customId)) return;
+        const { configKey, config } = MODAL_TO_ENTRY[interaction.customId];
+        const discordIdentity = formatDiscordIdentity(interaction.user);
 
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-        const mode = getTrueMoneyMode(interaction);
+        const mode = getTrueMoneyMode();
         if (!mode) {
-            await interaction.editReply('❌ ช่องทางซอง TrueMoney ยังไม่เปิดสำหรับคุณ กรุณาเลือก Gank จากปุ่มตัวละครครับ');
+            await interaction.editReply('❌ ช่องทางซอง TrueMoney ยังไม่เปิดใช้งาน กรุณาเลือก Gank จากปุ่มตัวละครครับ');
             return;
         }
-        const phoneNumber = process.env.PHONE_NUMBER;
 
         const voucherHash = parseTrueMoneyLink(interaction.fields.getTextInputValue('truemoney_link'));
         if (!voucherHash) {
-            await interaction.editReply('❌ ลิงก์ไม่ถูกต้องครับ กรุณาใช้ลิงก์ซองอั่งเปา TrueMoney เท่านั้น');
+            await interaction.editReply('❌ ลิงก์ไม่ถูกต้องครับ กรุณาใช้ลิงก์ซองอั่งเปา TrueMoney (`https://gift.truemoney.com/campaign/?v=...`) เท่านั้น');
             return;
         }
 
-        const slot = acquirePaymentSlot(interaction.user.id, voucherHash);
+        const fingerprint = voucherFingerprint(voucherHash);
+        const slot = acquireSubmissionSlot(interaction.user.id, fingerprint);
+        const serviceHours = getTrueMoneyServiceHours();
         if (!slot.ok) {
             const messages = {
-                user_busy: '⏳ ระบบกำลังตรวจซองก่อนหน้าของคุณอยู่ กรุณารอให้เสร็จก่อนครับ',
-                voucher_busy: '⏳ ซองนี้กำลังถูกตรวจสอบอยู่ กรุณารอสักครู่ครับ',
-                system_busy: '⏳ มีผู้ใช้กำลังรับซองอยู่ กรุณาลองใหม่อีกครั้งในไม่ช้าครับ',
+                user_busy: '⏳ ระบบกำลังส่งรายการก่อนหน้าของคุณอยู่ กรุณารอสักครู่ครับ',
                 cooldown: `⏳ กรุณารออีกประมาณ **${slot.retryAfterSeconds} วินาที** แล้วลองใหม่ครับ`,
+                duplicate_voucher: `⚠️ ลิงก์ซองนี้ถูกส่งเข้าระบบไปแล้วครับ (รหัส \`${slot.requestCode}\`) แอดมินจะตรวจสอบและดำเนินการให้ในช่วงเวลา **${serviceHours}** ครับ`,
             };
             await interaction.editReply(messages[slot.reason]);
             return;
         }
 
-        const fingerprint = voucherFingerprint(voucherHash);
-        const requiredSatang = config.amount * 100;
-        const auditBase = {
-            voucherFingerprint: fingerprint,
-            discordUserId: interaction.user.id,
-            discordTag: interaction.user.tag,
-            guildId: interaction.guildId,
-            roleId: config.roleId,
-            roleName: config.roleName,
-        };
-        let browser;
-        let paymentPhase = 'before_redeem';
-
         try {
-            let fulfillment;
-            if (mode === 'auto') {
-                fulfillment = await getFulfillmentTarget(interaction, config);
-                if (!fulfillment.ok) {
-                    await interaction.editReply(fulfillment.message);
-                    return;
-                }
+            if (!interaction.inGuild?.() || !interaction.guild) {
+                await interaction.editReply('❌ ระบบรับซองได้เฉพาะในเซิร์ฟเวอร์ Discord เท่านั้นครับ');
+                return;
             }
 
-            browser = await chromium.launch({ headless: true, timeout: TRUE_MONEY_REQUEST_TIMEOUT_MS });
-            const context = await browser.newContext();
-            const page = await context.newPage();
-            page.setDefaultTimeout(TRUE_MONEY_REQUEST_TIMEOUT_MS);
-            page.setDefaultNavigationTimeout(TRUE_MONEY_REQUEST_TIMEOUT_MS);
-            const landing = await page.goto(`https://gift.truemoney.com/campaign/?v=${voucherHash}`, {
-                waitUntil: 'domcontentloaded',
+            const target = await getFulfillmentTarget(interaction.guild, interaction.user.id, config);
+            if (!target.ok) {
+                await interaction.editReply(target.message);
+                return;
+            }
+
+            const reviewChannelId = getTrueMoneyReviewChannelId();
+            const reviewChannel = interaction.client.channels.cache.get(reviewChannelId)
+                ?? await interaction.client.channels.fetch(reviewChannelId);
+            if (!reviewChannel?.isTextBased?.()) {
+                throw new Error('ไม่พบห้องสำหรับส่งคำขอตรวจซอง TrueMoney');
+            }
+
+            const shortId = crypto.randomBytes(3).toString('hex').toUpperCase();
+            const requestCode = `TM-${shortId}`;
+            const voucherUrl = `https://gift.truemoney.com/campaign/?v=${voucherHash}`;
+
+            await reviewChannel.send({
+                embeds: [buildReviewEmbed({
+                    requestCode,
+                    buyerUserId: interaction.user.id,
+                    discordIdentity,
+                    config,
+                    voucherUrl,
+                    serviceHours,
+                })],
+                components: [buildReviewActionRow({
+                    shortId,
+                    buyerUserId: interaction.user.id,
+                    configKey,
+                    voucherUrl,
+                })],
+                allowedMentions: { parse: [] },
             });
 
-            const campaignBlocked = landing?.status() === 403;
-            const verifyResponse = campaignBlocked
-                ? { httpStatus: 403, cfRay: landing.headers()['cf-ray'] }
-                : await fetchJsonInsidePage(
-                    page,
-                    `https://gift.truemoney.com/campaign/vouchers/${voucherHash}/verify?mobile=${encodeURIComponent(phoneNumber)}`,
-                );
-            if (verifyResponse.httpStatus === 403) {
-                const stage = campaignBlocked ? 'campaign' : 'verify';
-                const rayId = verifyResponse.cfRay;
-                const trace = /^[a-f\d]{16}(?:-[a-z]{3})?$/i.test(rayId ?? '') ? `, CF-Ray ${rayId}` : '';
-                const diagnostic = `HTTP 403 (${stage}${trace}) — ยังไม่ได้รับซอง`;
-                console.warn(`[TrueMoney] ${diagnostic}`);
-                await interaction.editReply('❌ TrueMoney ปฏิเสธการตรวจซอง (HTTP 403) บอตยังไม่ได้รับเงินจากซองนี้ครับ');
-                await sendLog(interaction.client, `🟡 **[TrueMoney ตรวจซองถูกปฏิเสธ]** ${discordIdentity} ${diagnostic}`);
-                return;
-            }
-            if (!verifyResponse.body || (!verifyResponse.httpOk && verifyResponse.body.status?.code === 'SUCCESS')) {
-                throw new Error(`TrueMoney verify response ไม่ถูกต้อง (HTTP ${verifyResponse.httpStatus})`);
-            }
-
-            const verified = inspectVerifiedVoucher(verifyResponse.body, requiredSatang);
-            if (!verified.ok) {
-                const verifyMessages = {
-                    VOUCHER_OUT_OF_STOCK: '❌ ซองอั่งเปานี้ถูกรับไปแล้ว หรือไม่มีเงินเหลืออยู่ครับ',
-                    VOUCHER_EXPIRED: '❌ ซองอั่งเปานี้หมดอายุแล้วครับ',
-                };
-
-                if (verified.step === 'verify_failed') {
-                    await interaction.editReply(verifyMessages[verified.code] ?? `❌ ไม่สามารถตรวจสอบซองได้ (รหัส: ${verified.code})`);
-                } else if (verified.step === 'multi_recipient') {
-                    await interaction.editReply('❌ ระบบรับเฉพาะซองแบบ **ส่งให้คนเดียว** เท่านั้นครับ\n*บอทยังไม่ได้ดึงเงิน กรุณาสร้างซองใหม่แบบคนเดียวครับ*');
-                } else if (verified.step === 'cannot_verify_recipient_count') {
-                    await interaction.editReply('❌ ระบบไม่สามารถยืนยันได้ว่าเป็นซองคนเดียว จึงยังไม่ได้รับเงิน กรุณาแจ้งแอดมินครับ');
-                } else if (verified.step === 'cannot_read_amount') {
-                    await interaction.editReply('❌ ไม่สามารถอ่านยอดเงินจากซองได้ ระบบยังไม่ได้รับเงิน กรุณาแจ้งแอดมินครับ');
-                } else if (verified.step === 'insufficient') {
-                    const amount = formatSatang(verified.amountSatang);
-                    await interaction.editReply(`❌ **ยอดเงินไม่พอครับ!**\nซองนี้มีเงิน **${amount} บาท** (ขั้นต่ำสำหรับ ${config.roleName} คือ ${config.amount} บาท)\n*บอทยังไม่ได้ดึงเงิน ลิงก์ซองนี้ยังใช้งานได้ปกติครับ*`);
-                }
-
-                await sendLog(interaction.client, `🟡 **[ไม่ได้รับเงิน]** ${discordIdentity} → ${verified.step}${verified.code ? ` (${verified.code})` : ''}`);
-                return;
-            }
-
-            if (mode === 'verify') {
-                await interaction.editReply(`✅ ตรวจซองคนเดียวได้สำเร็จ ยอด **${formatSatang(verified.amountSatang)} บาท** ขณะนี้เป็นโหมดทดสอบ ซองยังไม่ได้ถูกรับและยังไม่ได้มอบยศครับ`);
-                return;
-            }
-
-            paymentPhase = 'redeem_started';
+            trackSubmittedVoucher(fingerprint, requestCode);
             await recordTransactionAudit({
-                ...auditBase,
-                status: 'redeem_started',
-                verifiedAmountSatang: verified.amountSatang,
+                status: 'manual_submitted',
+                requestCode,
+                voucherFingerprint: fingerprint,
+                discordUserId: interaction.user.id,
+                discordTag: interaction.user.tag ?? interaction.user.username,
+                guildId: interaction.guildId,
+                roleId: config.roleId,
+                roleName: config.roleName,
+                expectedAmountSatang: config.amount * 100,
             });
 
-            const redeemResponse = await fetchJsonInsidePage(
-                page,
-                `https://gift.truemoney.com/campaign/vouchers/${voucherHash}/redeem`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ mobile: phoneNumber, voucher_hash: voucherHash }),
-                },
-            );
-            if (!redeemResponse.body || (!redeemResponse.httpOk && redeemResponse.body.status?.code === 'SUCCESS')) {
-                throw new Error(`TrueMoney redeem response ไม่ถูกต้อง (HTTP ${redeemResponse.httpStatus})`);
-            }
-
-            const redeemed = inspectRedeemedVoucher(redeemResponse.body, verified.amountSatang, requiredSatang);
-            if (!redeemed.ok) {
-                if (redeemed.step === 'redeemed_below_minimum') {
-                    paymentPhase = 'redeemed_amount_mismatch';
-                    const amount = formatSatang(redeemed.amountSatang);
-                    await recordTransactionAudit({ ...auditBase, status: paymentPhase, actualAmountSatang: redeemed.amountSatang });
-                    await interaction.editReply(`⚠️ ระบบรับเงินได้ **${amount} บาท** ซึ่งต่ำกว่าราคา กรุณาติดต่อแอดมินพร้อม User ID **${interaction.user.id}** ครับ`);
-                    await sendLog(interaction.client, `🔴 **[CRITICAL: ยอดรับจริงไม่ตรง]** ${discordIdentity} รับ ${amount} บาท ต้องการ ${config.amount} บาท`);
-                    return;
-                }
-
-                paymentPhase = 'redeem_failed';
-                let errorMessage = `❌ ดึงเงินไม่สำเร็จ (รหัส: ${redeemed.code})`;
-                if (redeemed.code === 'CANNOT_GET_OWN_VOUCHER') {
-                    errorMessage = '❌ รับไม่ได้เพราะเป็นซองที่สร้างจาก Wallet ของผู้รับเองครับ';
-                }
-                await recordTransactionAudit({ ...auditBase, status: paymentPhase, redeemCode: redeemed.code });
-                await interaction.editReply(errorMessage);
-                await sendLog(interaction.client, `🔴 **[ดึงเงินล้มเหลว]** ${discordIdentity} → ${redeemed.code}`);
-                return;
-            }
-
-            paymentPhase = 'redeemed';
-            await recordTransactionAudit({
-                ...auditBase,
-                status: paymentPhase,
-                actualAmountSatang: redeemed.amountSatang,
-                amountSource: redeemed.amountSource,
-            });
-
-            const amount = formatSatang(redeemed.amountSatang);
-            try {
-                await fulfillment.member.roles.add(fulfillment.role, `TrueMoney donation ${amount} baht`);
-            } catch (roleError) {
-                paymentPhase = 'role_failed';
-                await recordTransactionAudit({
-                    ...auditBase,
-                    status: paymentPhase,
-                    actualAmountSatang: redeemed.amountSatang,
-                    error: roleError.message,
-                });
-                await interaction.editReply(`✅ รับเงินสำเร็จ **${amount} บาท** แล้วครับ!\n❗ แต่ระบบให้ยศไม่ได้ กรุณาติดต่อแอดมินพร้อม User ID **${interaction.user.id}** เพื่อรับยศ **${config.roleName}** ครับ`);
-                await sendLog(interaction.client, `🔴 **[ให้ยศล้มเหลว — ตรวจสอบด่วน]**\n${discordIdentity}\nยอด: **${amount} บาท**\nยศ: **${config.roleName}**\nError: \`${roleError.message}\``);
-                return;
-            }
-
-            paymentPhase = 'role_granted';
-            await recordTransactionAudit({
-                ...auditBase,
-                status: paymentPhase,
-                actualAmountSatang: redeemed.amountSatang,
-            });
-            await interaction.editReply(`✅ รับเงินสำเร็จ **${amount} บาท**!\n🎉 ระบบมอบยศ **${config.roleName}** ให้คุณเรียบร้อยแล้ว ขอบคุณที่สนับสนุนครับ!`);
-            await sendLog(interaction.client, `🟢 **[โดเนทสำเร็จ]** ${discordIdentity} โดเนท **${amount} บาท** → ได้รับยศ **${config.roleName}**`);
+            await interaction.editReply([
+                '✅ **ส่งลิงก์ซองอั่งเปา TrueMoney ให้แอดมินเรียบร้อยแล้วครับ!**',
+                `รหัสรายการ: **\`${requestCode}\`**`,
+                `ตัวละคร / ยศ: **${config.roleName}** (**${config.amount} บาท**)`,
+                '',
+                `⏰ **เวลาทำการ:** แอดมินจะเข้ามาตรวจสอบ กดรับซอง และมอบยศให้ในช่วงเวลา **${serviceHours}** ครับ`,
+                '📩 เมื่อแอดมินดำเนินการเสร็จ บอทจะมอบยศและแจ้งผลทาง DM อัตโนมัติ',
+                '⚠️ กรุณาใช้ซองแบบ **ส่งให้คนเดียว** ที่มียอดครบตามราคา และอย่ากดรับซองคืนเองก่อนแอดมินตรวจสอบนะครับ',
+            ].join('\n'));
         } catch (error) {
-            const errorMessage = String(error?.message ?? error).replaceAll(voucherHash, '[voucher]').replaceAll(phoneNumber, '[phone]');
-            console.error('[ERROR] interactionCreate:', errorMessage);
-            const isAmbiguousPayment = paymentPhase === 'redeem_started';
-            const moneyWasRedeemed = ['redeemed', 'redeemed_amount_mismatch', 'role_failed', 'role_granted'].includes(paymentPhase);
-            const auditStatus = isAmbiguousPayment
-                ? 'redeem_unknown'
-                : moneyWasRedeemed
-                    ? 'post_redeem_error'
-                    : 'system_error';
-            await recordTransactionAudit({ ...auditBase, status: auditStatus, paymentPhase, error: errorMessage });
-
-            if (isAmbiguousPayment) {
-                await interaction.editReply('⚠️ ระบบขาดการติดต่อระหว่างรับซอง ห้ามส่งซองเดิมซ้ำ กรุณาติดต่อแอดมินพร้อม User ID **' + interaction.user.id + '** ครับ').catch(() => {});
-                await sendLog(interaction.client, `🔴 **[CRITICAL: สถานะรับเงินไม่ชัดเจน]** ${discordIdentity} Error: \`${errorMessage}\``);
-            } else if (moneyWasRedeemed) {
-                await interaction.editReply('⚠️ ระบบรับเงินแล้วแต่เกิดข้อผิดพลาดภายหลัง กรุณาติดต่อแอดมินพร้อม User ID **' + interaction.user.id + '** ครับ').catch(() => {});
-                await sendLog(interaction.client, `🔴 **[Post-redeem Error]** ${discordIdentity} Phase: \`${paymentPhase}\` Error: \`${errorMessage}\``);
-            } else {
-                await interaction.editReply('❌ เกิดข้อผิดพลาดระหว่างตรวจซอง ระบบยังไม่ได้รับเงิน กรุณาลองใหม่ครับ').catch(() => {});
-                await sendLog(interaction.client, `🔴 **[System Error — ยังไม่ได้รับเงิน]** ${discordIdentity} Error: \`${errorMessage}\``);
-            }
+            const errorMessage = String(error?.message ?? error).replaceAll(voucherHash, '[voucher]');
+            console.error('[ERROR] interactionCreate (manual TrueMoney):', errorMessage);
+            await recordTransactionAudit({
+                status: 'manual_submit_error',
+                voucherFingerprint: fingerprint,
+                discordUserId: interaction.user.id,
+                discordTag: interaction.user.tag ?? interaction.user.username,
+                guildId: interaction.guildId,
+                roleId: config.roleId,
+                roleName: config.roleName,
+                error: errorMessage,
+            });
+            await interaction.editReply('❌ ส่งลิงก์ซองให้แอดมินไม่สำเร็จ กรุณาลองใหม่หรือแจ้งแอดมินครับ').catch(() => {});
         } finally {
-            if (browser) await browser.close().catch(() => {});
-            releasePaymentSlot(interaction.user.id, voucherHash);
+            releaseSubmissionSlot(interaction.user.id);
         }
     },
     _internals: {
         ROLE_CONFIG,
+        DEFAULT_SERVICE_HOURS,
         parseTrueMoneyLink,
-        parseBahtToSatang,
-        readRecipientCount,
-        inspectVerifiedVoucher,
-        inspectRedeemedVoucher,
-        acquirePaymentSlot,
-        releasePaymentSlot,
+        getTrueMoneyMode,
+        getTrueMoneyReviewChannelId,
+        getTrueMoneyServiceHours,
+        parseReviewActionCustomId,
+        parseRejectModalCustomId,
+        acquireSubmissionSlot,
+        releaseSubmissionSlot,
         resetPaymentStateForTests() {
             activeUsers.clear();
-            activeVouchers.clear();
+            activeReviewActions.clear();
+            submittedVouchers.clear();
+            requestFingerprints.clear();
             userCooldowns.clear();
-            activePaymentCount = 0;
         },
     },
 };
