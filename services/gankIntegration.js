@@ -31,8 +31,12 @@ function getTipUrl() {
     }
 }
 
+function isGankConfigured() {
+    return Boolean(parseStreamUserId(process.env.GANK_STREAM_URL));
+}
+
 async function createPendingGankOrder(interaction, configKey, config) {
-    if (!parseStreamUserId(process.env.GANK_STREAM_URL)) {
+    if (!isGankConfigured()) {
         return {
             flags: MessageFlags.Ephemeral,
             content: '❌ ระบบรับเงิน Gank ยังไม่ได้ตั้งค่า จึงยังไม่เปิดรับชำระเงิน กรุณาแจ้งแอดมินครับ',
@@ -168,6 +172,7 @@ function startGankIntegration(client) {
 
 module.exports = {
     createPendingGankOrder,
+    isGankConfigured,
     handleGankMessage,
     startGankIntegration,
     _internals: { orderManager, getTipUrl, formatSatang, grantOrderRole },

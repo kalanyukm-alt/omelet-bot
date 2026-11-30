@@ -3,10 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { chromium } = require('playwright');
 
 const gankOrderStorePath = path.join(os.tmpdir(), `shopomelet-gank-interaction-${process.pid}.json`);
 process.env.GANK_ORDER_STORE_PATH = gankOrderStorePath;
 process.env.GANK_STREAM_URL = 'https://stream.ganknow.com/00000000-0000-4000-8000-000000000001';
+delete process.env.TRUEMONEY_MODE;
 
 const interactionCreateEvent = require('../events/interactionCreate');
 const {
@@ -158,4 +160,81 @@ test('ปุ่ม custom id รุ่นเดิมถูกเปลี่ย
 
     assert.match(reply.content, /OML-[A-Z0-9]{6}/);
     assert.equal(reply.components[0].toJSON().components[0].label, 'เปิดหน้าจ่ายเงิน Gank');
+});
+
+function setTrueMoneyMode(t, mode) {
+    const originalPhone = process.env.PHONE_NUMBER;
+    const originalMode = process.env.TRUEMONEY_MODE;
+    process.env.PHONE_NUMBER = '0000000000';
+    process.env.TRUEMONEY_MODE = mode;
+    t.after(() => {
+        if (originalPhone === undefined) delete process.env.PHONE_NUMBER;
+        else process.env.PHONE_NUMBER = originalPhone;
+        if (originalMode === undefined) delete process.env.TRUEMONEY_MODE;
+        else process.env.TRUEMONEY_MODE = originalMode;
+    });
+}
+
+test('ปุ่มตัวละครให้เลือก Gank หรือซอง TrueMoney เมื่อเปิดรับทั้งสองช่องทาง', async (t) => {
+    setTrueMoneyMode(t, 'auto');
+    const reply = t.mock.fn();
+    const showModal = t.mock.fn();
+    const button = {
+        isButton: () => true,
+        user: { id: 'discord-user-with-choice' },
+        guildId: 'guild-1',
+        reply,
+        showModal,
+    };
+
+    await interactionCreateEvent.execute({ ...button, customId: 'buy_yuri' });
+    const [menu] = reply.mock.calls[0].arguments;
+    assert.deepEqual(menu.components[0].toJSON().components.map(component => component.custom_id), [
+        'pay_gank:buy_yuri', 'pay_truemoney:buy_yuri',
+    ]);
+    assert.equal(menu.flags, 64);
+    assert.doesNotMatch(menu.content, /OML-/);
+
+    await interactionCreateEvent.execute({ ...button, customId: 'pay_gank:buy_yuri' });
+    assert.match(reply.mock.calls[1].arguments[0].content, /OML-[A-Z0-9]{6}/);
+
+    await interactionCreateEvent.execute({ ...button, customId: 'pay_truemoney:buy_yuri' });
+    const modal = showModal.mock.calls[0].arguments[0].toJSON();
+    assert.equal(modal.custom_id, 'modal_yuri');
+    assert.equal(modal.components[0].components[0].custom_id, 'truemoney_link');
+});
+
+test('โหมด verify ให้เฉพาะแอดมินตรวจซองและไม่เรียกรับเงิน', async (t) => {
+    setTrueMoneyMode(t, 'verify');
+    const verify = t.mock.fn(async () => ({ httpOk: true, httpStatus: 200, body: verifyResponse() }));
+    const close = t.mock.fn(async () => {});
+    const page = {
+        setDefaultTimeout() {},
+        setDefaultNavigationTimeout() {},
+        goto: async () => ({ status: () => 200 }),
+        evaluate: verify,
+    };
+    const launch = t.mock.method(chromium, 'launch', async () => ({
+        newContext: async () => ({ newPage: async () => page }),
+        close,
+    }));
+    const submission = {
+        isButton: () => false,
+        isModalSubmit: () => true,
+        customId: 'modal_yuri',
+        user: { id: 'true-money-test-admin' },
+        fields: { getTextInputValue: () => 'https://gift.truemoney.com/campaign/?v=AbCdEf123456' },
+        deferReply: t.mock.fn(),
+        editReply: t.mock.fn(),
+    };
+
+    await interactionCreateEvent.execute({ ...submission, memberPermissions: { has: () => false } });
+    assert.equal(launch.mock.callCount(), 0);
+    assert.match(submission.editReply.mock.calls[0].arguments[0], /ยังไม่เปิดสำหรับคุณ/);
+
+    await interactionCreateEvent.execute({ ...submission, memberPermissions: { has: () => true } });
+    assert.equal(verify.mock.callCount(), 1);
+    assert.match(verify.mock.calls[0].arguments[1].requestUrl, /\/verify\?/);
+    assert.match(submission.editReply.mock.calls[1].arguments[0], /ตรวจซองคนเดียวได้สำเร็จ/);
+    assert.equal(close.mock.callCount(), 1);
 });

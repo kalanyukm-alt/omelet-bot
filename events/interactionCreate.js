@@ -1,16 +1,18 @@
 const {
     ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
     ModalBuilder,
     TextInputBuilder,
     TextInputStyle,
     MessageFlags,
     PermissionFlagsBits,
 } = require('discord.js');
-const { chromium } = require('playwright'); // 📌 อาวุธทะลวงเกราะของเรา (ห้ามทิ้งเด็ดขาด!)
+const { chromium } = require('playwright');
 const crypto = require('node:crypto');
 const { recordTransactionAudit } = require('../services/transactionAudit');
 const { formatDiscordIdentity, sendLog } = require('../services/discordLog');
-const { createPendingGankOrder } = require('../services/gankIntegration');
+const { createPendingGankOrder, isGankConfigured } = require('../services/gankIntegration');
 
 // ===== CONFIG: ข้อมูลตัวละคร (เพิ่มตัวใหม่แค่มาแก้ตรงนี้) =====
 const ROLE_CONFIG = {
@@ -73,6 +75,7 @@ const USER_COOLDOWN_MS = 15_000;
 const MAX_CONCURRENT_PAYMENTS = 2;
 const TRUE_MONEY_REQUEST_TIMEOUT_MS = 15_000;
 const TRUE_MONEY_BUTTON_PREFIX = 'pay_truemoney:';
+const GANK_BUTTON_PREFIX = 'pay_gank:';
 const activeUsers = new Set();
 const activeVouchers = new Set();
 const userCooldowns = new Map();
@@ -267,7 +270,12 @@ async function fetchJsonInsidePage(page, url, options = {}) {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            const response = await fetch(requestUrl, { ...requestOptions, signal: controller.signal });
+            const response = await fetch(requestUrl, {
+                ...requestOptions,
+                mode: 'same-origin',
+                redirect: 'error',
+                signal: controller.signal,
+            });
             const text = await response.text();
             let body;
             try {
@@ -282,10 +290,18 @@ async function fetchJsonInsidePage(page, url, options = {}) {
     }, { requestUrl: url, requestOptions: options, timeoutMs: TRUE_MONEY_REQUEST_TIMEOUT_MS });
 }
 
-function buildTrueMoneyModal(config) {
+function getTrueMoneyMode(interaction) {
+    if (!/^0\d{9}$/.test(process.env.PHONE_NUMBER ?? '')) return null;
+    const mode = process.env.TRUEMONEY_MODE;
+    if (mode === 'auto') return mode;
+    if (mode === 'verify' && interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return mode;
+    return null;
+}
+
+function buildTrueMoneyModal(config, mode) {
     const modal = new ModalBuilder()
         .setCustomId(config.modalId)
-        .setTitle(config.title);
+        .setTitle(`${mode === 'verify' ? 'ตรวจซอง TrueMoney' : 'ซอง TrueMoney'} • ${config.amount} บาท`);
 
     const linkInput = new TextInputBuilder()
         .setCustomId('truemoney_link')
@@ -302,40 +318,57 @@ function buildTrueMoneyModal(config) {
 module.exports = {
     name: 'interactionCreate',
     async execute(interaction) {
-        // ─── กดปุ่มตัวละคร → สร้างรายการ Gank ที่ผูกกับ Discord user และยศ ───
         if (interaction.isButton()) {
-            const directConfig = ROLE_CONFIG[interaction.customId];
-            if (directConfig) {
-                const reply = await createPendingGankOrder(interaction, interaction.customId, directConfig);
-                return await interaction.reply(reply);
-            }
+            const { customId } = interaction;
+            const gankRequested = customId.startsWith(GANK_BUTTON_PREFIX);
+            const trueMoneyRequested = customId.startsWith(TRUE_MONEY_BUTTON_PREFIX);
+            const prefix = gankRequested ? GANK_BUTTON_PREFIX : trueMoneyRequested ? TRUE_MONEY_BUTTON_PREFIX : '';
+            const configKey = customId.slice(prefix.length);
+            if (!Object.hasOwn(ROLE_CONFIG, configKey)) return;
 
-            if (interaction.customId.startsWith(TRUE_MONEY_BUTTON_PREFIX)) {
-                const configKey = interaction.customId.slice(TRUE_MONEY_BUTTON_PREFIX.length);
-                const config = ROLE_CONFIG[configKey];
-                if (!config) return;
+            const config = ROLE_CONFIG[configKey];
+            const mode = getTrueMoneyMode(interaction);
+            if (gankRequested || !mode) {
                 const reply = await createPendingGankOrder(interaction, configKey, config);
                 return await interaction.reply(reply);
             }
 
-            return;
+            if (trueMoneyRequested || !isGankConfigured()) {
+                return await interaction.showModal(buildTrueMoneyModal(config, mode));
+            }
+
+            const row = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`${GANK_BUTTON_PREFIX}${configKey}`)
+                    .setLabel('จ่ายผ่าน Gank')
+                    .setStyle(ButtonStyle.Primary),
+                new ButtonBuilder()
+                    .setCustomId(`${TRUE_MONEY_BUTTON_PREFIX}${configKey}`)
+                    .setLabel(mode === 'verify' ? 'ทดสอบตรวจซอง TrueMoney' : 'จ่ายด้วยซอง TrueMoney')
+                    .setStyle(ButtonStyle.Secondary),
+            );
+            return await interaction.reply({
+                content: `เลือกวิธีชำระสำหรับ **${config.roleName} — ${config.amount} บาท**`,
+                flags: MessageFlags.Ephemeral,
+                components: [row],
+            });
         }
 
         // ─── กรอก Modal → ประมวลผล ───
         if (!interaction.isModalSubmit()) return;
         const discordIdentity = formatDiscordIdentity(interaction.user);
 
+        if (!Object.hasOwn(MODAL_TO_CONFIG, interaction.customId)) return;
         const config = MODAL_TO_CONFIG[interaction.customId];
-        if (!config) return;
 
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-        const phoneNumber = process.env.PHONE_NUMBER;
-        if (!/^0\d{9}$/.test(phoneNumber ?? '')) {
-            await interaction.editReply('❌ ระบบรับเงินยังตั้งค่าไม่ครบ ระบบยังไม่ได้รับเงิน กรุณาแจ้งแอดมินครับ');
-            await sendLog(interaction.client, `🔴 **[Config Error]** PHONE_NUMBER ไม่ถูกต้อง`);
+        const mode = getTrueMoneyMode(interaction);
+        if (!mode) {
+            await interaction.editReply('❌ ช่องทางซอง TrueMoney ยังไม่เปิดสำหรับคุณ กรุณาเลือก Gank จากปุ่มตัวละครครับ');
             return;
         }
+        const phoneNumber = process.env.PHONE_NUMBER;
 
         const voucherHash = parseTrueMoneyLink(interaction.fields.getTextInputValue('truemoney_link'));
         if (!voucherHash) {
@@ -369,30 +402,36 @@ module.exports = {
         let paymentPhase = 'before_redeem';
 
         try {
-            // ตรวจว่ามอบยศได้จริงก่อนเริ่มตรวจและรับเงิน
-            const fulfillment = await getFulfillmentTarget(interaction, config);
-            if (!fulfillment.ok) {
-                await interaction.editReply(fulfillment.message);
-                return;
+            let fulfillment;
+            if (mode === 'auto') {
+                fulfillment = await getFulfillmentTarget(interaction, config);
+                if (!fulfillment.ok) {
+                    await interaction.editReply(fulfillment.message);
+                    return;
+                }
             }
 
             browser = await chromium.launch({ headless: true, timeout: TRUE_MONEY_REQUEST_TIMEOUT_MS });
-            const context = await browser.newContext({
-                userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
-            });
+            const context = await browser.newContext();
             const page = await context.newPage();
             page.setDefaultTimeout(TRUE_MONEY_REQUEST_TIMEOUT_MS);
             page.setDefaultNavigationTimeout(TRUE_MONEY_REQUEST_TIMEOUT_MS);
-            await page.goto(`https://gift.truemoney.com/campaign/?v=${voucherHash}`, {
-                waitUntil: 'networkidle',
-                timeout: TRUE_MONEY_REQUEST_TIMEOUT_MS,
+            const landing = await page.goto(`https://gift.truemoney.com/campaign/?v=${voucherHash}`, {
+                waitUntil: 'domcontentloaded',
             });
 
-            const verifyResponse = await fetchJsonInsidePage(
-                page,
-                `https://gift.truemoney.com/campaign/vouchers/${voucherHash}/verify?mobile=${encodeURIComponent(phoneNumber)}`,
-            );
-            if (!verifyResponse.body) {
+            const verifyResponse = landing?.status() === 403
+                ? { httpStatus: 403 }
+                : await fetchJsonInsidePage(
+                    page,
+                    `https://gift.truemoney.com/campaign/vouchers/${voucherHash}/verify?mobile=${encodeURIComponent(phoneNumber)}`,
+                );
+            if (verifyResponse.httpStatus === 403) {
+                await interaction.editReply('❌ TrueMoney ปฏิเสธการตรวจซองจากเซิร์ฟเวอร์ (HTTP 403) บอตยังไม่ได้รับเงินครับ');
+                await sendLog(interaction.client, `🟡 **[TrueMoney ตรวจซองถูกปฏิเสธ]** ${discordIdentity} HTTP 403 — ยังไม่ได้รับเงิน`);
+                return;
+            }
+            if (!verifyResponse.body || (!verifyResponse.httpOk && verifyResponse.body.status?.code === 'SUCCESS')) {
                 throw new Error(`TrueMoney verify response ไม่ถูกต้อง (HTTP ${verifyResponse.httpStatus})`);
             }
 
@@ -420,6 +459,11 @@ module.exports = {
                 return;
             }
 
+            if (mode === 'verify') {
+                await interaction.editReply(`✅ ตรวจซองคนเดียวได้สำเร็จ ยอด **${formatSatang(verified.amountSatang)} บาท** ขณะนี้เป็นโหมดทดสอบ ซองยังไม่ได้ถูกรับและยังไม่ได้มอบยศครับ`);
+                return;
+            }
+
             paymentPhase = 'redeem_started';
             await recordTransactionAudit({
                 ...auditBase,
@@ -436,7 +480,7 @@ module.exports = {
                     body: JSON.stringify({ mobile: phoneNumber, voucher_hash: voucherHash }),
                 },
             );
-            if (!redeemResponse.body) {
+            if (!redeemResponse.body || (!redeemResponse.httpOk && redeemResponse.body.status?.code === 'SUCCESS')) {
                 throw new Error(`TrueMoney redeem response ไม่ถูกต้อง (HTTP ${redeemResponse.httpStatus})`);
             }
 
@@ -495,7 +539,8 @@ module.exports = {
             await interaction.editReply(`✅ รับเงินสำเร็จ **${amount} บาท**!\n🎉 ระบบมอบยศ **${config.roleName}** ให้คุณเรียบร้อยแล้ว ขอบคุณที่สนับสนุนครับ!`);
             await sendLog(interaction.client, `🟢 **[โดเนทสำเร็จ]** ${discordIdentity} โดเนท **${amount} บาท** → ได้รับยศ **${config.roleName}**`);
         } catch (error) {
-            console.error('[ERROR] interactionCreate:', error);
+            const errorMessage = String(error?.message ?? error).replaceAll(voucherHash, '[voucher]').replaceAll(phoneNumber, '[phone]');
+            console.error('[ERROR] interactionCreate:', errorMessage);
             const isAmbiguousPayment = paymentPhase === 'redeem_started';
             const moneyWasRedeemed = ['redeemed', 'redeemed_amount_mismatch', 'role_failed', 'role_granted'].includes(paymentPhase);
             const auditStatus = isAmbiguousPayment
@@ -503,17 +548,17 @@ module.exports = {
                 : moneyWasRedeemed
                     ? 'post_redeem_error'
                     : 'system_error';
-            await recordTransactionAudit({ ...auditBase, status: auditStatus, paymentPhase, error: error.message });
+            await recordTransactionAudit({ ...auditBase, status: auditStatus, paymentPhase, error: errorMessage });
 
             if (isAmbiguousPayment) {
                 await interaction.editReply('⚠️ ระบบขาดการติดต่อระหว่างรับซอง ห้ามส่งซองเดิมซ้ำ กรุณาติดต่อแอดมินพร้อม User ID **' + interaction.user.id + '** ครับ').catch(() => {});
-                await sendLog(interaction.client, `🔴 **[CRITICAL: สถานะรับเงินไม่ชัดเจน]** ${discordIdentity} Error: \`${error.message}\``);
+                await sendLog(interaction.client, `🔴 **[CRITICAL: สถานะรับเงินไม่ชัดเจน]** ${discordIdentity} Error: \`${errorMessage}\``);
             } else if (moneyWasRedeemed) {
                 await interaction.editReply('⚠️ ระบบรับเงินแล้วแต่เกิดข้อผิดพลาดภายหลัง กรุณาติดต่อแอดมินพร้อม User ID **' + interaction.user.id + '** ครับ').catch(() => {});
-                await sendLog(interaction.client, `🔴 **[Post-redeem Error]** ${discordIdentity} Phase: \`${paymentPhase}\` Error: \`${error.message}\``);
+                await sendLog(interaction.client, `🔴 **[Post-redeem Error]** ${discordIdentity} Phase: \`${paymentPhase}\` Error: \`${errorMessage}\``);
             } else {
                 await interaction.editReply('❌ เกิดข้อผิดพลาดระหว่างตรวจซอง ระบบยังไม่ได้รับเงิน กรุณาลองใหม่ครับ').catch(() => {});
-                await sendLog(interaction.client, `🔴 **[System Error — ยังไม่ได้รับเงิน]** ${discordIdentity} Error: \`${error.message}\``);
+                await sendLog(interaction.client, `🔴 **[System Error — ยังไม่ได้รับเงิน]** ${discordIdentity} Error: \`${errorMessage}\``);
             }
         } finally {
             if (browser) await browser.close().catch(() => {});
