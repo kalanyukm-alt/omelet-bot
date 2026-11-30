@@ -241,3 +241,53 @@ test('โหมด verify ให้เฉพาะแอดมินตรวจ
     assert.match(submission.editReply.mock.calls[1].arguments[0], /ตรวจซองคนเดียวได้สำเร็จ/);
     assert.equal(close.mock.callCount(), 1);
 });
+
+test('HTTP 403 หยุดก่อนรับซองและให้เปลี่ยนไป Gank สำหรับตัวละครเดิม', async (t) => {
+    setTrueMoneyMode(t, 'auto');
+    for (const stage of ['campaign', 'verify']) {
+        await t.test(stage, async (subtest) => {
+            const verifyRequest = subtest.mock.fn(async () => ({ httpOk: false, httpStatus: 403, body: null }));
+            const grantRole = subtest.mock.fn();
+            const warn = subtest.mock.method(console, 'warn', () => {});
+            subtest.mock.method(chromium, 'launch', async () => ({
+                newContext: async () => ({
+                    newPage: async () => ({
+                        setDefaultTimeout() {},
+                        setDefaultNavigationTimeout() {},
+                        goto: async () => ({ status: () => stage === 'campaign' ? 403 : 200 }),
+                        evaluate: verifyRequest,
+                    }),
+                }),
+                close: async () => {},
+            }));
+
+            const editReply = subtest.mock.fn();
+            await interactionCreateEvent.execute({
+                isButton: () => false,
+                isModalSubmit: () => true,
+                inGuild: () => true,
+                customId: 'modal_yuri',
+                guildId: 'guild-1',
+                guild: {
+                    members: {
+                        fetch: async () => ({ roles: { add: grantRole } }),
+                        fetchMe: async () => ({ permissions: { has: () => true }, roles: { highest: { comparePositionTo: () => 1 } } }),
+                    },
+                    roles: { fetch: async () => ({ managed: false }) },
+                },
+                user: { id: `true-money-blocked-${stage}` },
+                fields: { getTextInputValue: () => 'https://gift.truemoney.com/campaign/?v=AbCdEf123456' },
+                deferReply: async () => {},
+                editReply,
+            });
+
+            assert.equal(verifyRequest.mock.callCount(), stage === 'campaign' ? 0 : 1);
+            if (stage === 'verify') assert.match(verifyRequest.mock.calls[0].arguments[1].requestUrl, /\/verify\?/);
+            assert.equal(grantRole.mock.callCount(), 0);
+            assert.equal(warn.mock.calls[0].arguments[0], `[TrueMoney] HTTP 403 ที่ขั้น ${stage} — ยังไม่ได้รับซอง`);
+            const [reply] = editReply.mock.calls[0].arguments;
+            assert.match(reply.content, /HTTP 403.*ยังไม่ได้รับเงิน/);
+            assert.equal(reply.components[0].toJSON().components[0].custom_id, 'pay_gank:buy_yuri');
+        });
+    }
+});

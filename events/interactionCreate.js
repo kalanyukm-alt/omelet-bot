@@ -67,8 +67,8 @@ const ROLE_CONFIG = {
     buy_yada: { modalId: 'modal_yada', title: 'โดเนทให้ ญาดา (55 บาท)', roleId: '1548110478683807794', roleName: 'ญาดา', amount: 55 }, // ❤️ เพิ่มของ ญาดา เรียบร้อย!
 }; 
 
-const MODAL_TO_CONFIG = Object.fromEntries(
-    Object.values(ROLE_CONFIG).map(cfg => [cfg.modalId, cfg])
+const MODAL_TO_CONFIG_KEY = Object.fromEntries(
+    Object.entries(ROLE_CONFIG).map(([key, config]) => [config.modalId, key])
 );
 
 const USER_COOLDOWN_MS = 15_000;
@@ -298,6 +298,13 @@ function getTrueMoneyMode(interaction) {
     return null;
 }
 
+function buildGankButton(configKey) {
+    return new ButtonBuilder()
+        .setCustomId(`${GANK_BUTTON_PREFIX}${configKey}`)
+        .setLabel('จ่ายผ่าน Gank')
+        .setStyle(ButtonStyle.Primary);
+}
+
 function buildTrueMoneyModal(config, mode) {
     const modal = new ModalBuilder()
         .setCustomId(config.modalId)
@@ -338,10 +345,7 @@ module.exports = {
             }
 
             const row = new ActionRowBuilder().addComponents(
-                new ButtonBuilder()
-                    .setCustomId(`${GANK_BUTTON_PREFIX}${configKey}`)
-                    .setLabel('จ่ายผ่าน Gank')
-                    .setStyle(ButtonStyle.Primary),
+                buildGankButton(configKey),
                 new ButtonBuilder()
                     .setCustomId(`${TRUE_MONEY_BUTTON_PREFIX}${configKey}`)
                     .setLabel('จ่ายด้วย TrueMoney')
@@ -359,8 +363,9 @@ module.exports = {
         if (!interaction.isModalSubmit()) return;
         const discordIdentity = formatDiscordIdentity(interaction.user);
 
-        if (!Object.hasOwn(MODAL_TO_CONFIG, interaction.customId)) return;
-        const config = MODAL_TO_CONFIG[interaction.customId];
+        if (!Object.hasOwn(MODAL_TO_CONFIG_KEY, interaction.customId)) return;
+        const configKey = MODAL_TO_CONFIG_KEY[interaction.customId];
+        const config = ROLE_CONFIG[configKey];
 
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
@@ -421,15 +426,23 @@ module.exports = {
                 waitUntil: 'domcontentloaded',
             });
 
-            const verifyResponse = landing?.status() === 403
+            const campaignBlocked = landing?.status() === 403;
+            const verifyResponse = campaignBlocked
                 ? { httpStatus: 403 }
                 : await fetchJsonInsidePage(
                     page,
                     `https://gift.truemoney.com/campaign/vouchers/${voucherHash}/verify?mobile=${encodeURIComponent(phoneNumber)}`,
                 );
             if (verifyResponse.httpStatus === 403) {
-                await interaction.editReply('❌ TrueMoney ปฏิเสธการตรวจซองจากเซิร์ฟเวอร์ (HTTP 403) บอตยังไม่ได้รับเงินครับ');
-                await sendLog(interaction.client, `🟡 **[TrueMoney ตรวจซองถูกปฏิเสธ]** ${discordIdentity} HTTP 403 — ยังไม่ได้รับเงิน`);
+                const stage = campaignBlocked ? 'campaign' : 'verify';
+                const canUseGank = isGankConfigured();
+                const nextStep = canUseGank ? 'ถ้าต้องการเปลี่ยนวิธีชำระ กดจ่ายผ่าน Gank ด้านล่างได้ครับ' : 'กรุณาติดต่อแอดมินครับ';
+                console.warn(`[TrueMoney] HTTP 403 ที่ขั้น ${stage} — ยังไม่ได้รับซอง`);
+                await interaction.editReply({
+                    content: `❌ TrueMoney ปฏิเสธการตรวจซอง (HTTP 403) บอตยังไม่ได้รับเงินจากซองนี้\n${nextStep}`,
+                    components: canUseGank ? [new ActionRowBuilder().addComponents(buildGankButton(configKey))] : [],
+                });
+                await sendLog(interaction.client, `🟡 **[TrueMoney ตรวจซองถูกปฏิเสธ]** ${discordIdentity} HTTP 403 (${stage}) — ยังไม่ได้รับเงิน`);
                 return;
             }
             if (!verifyResponse.body || (!verifyResponse.httpOk && verifyResponse.body.status?.code === 'SUCCESS')) {
