@@ -344,7 +344,8 @@ module.exports = {
                     .setStyle(ButtonStyle.Primary),
                 new ButtonBuilder()
                     .setCustomId(`${TRUE_MONEY_BUTTON_PREFIX}${configKey}`)
-                    .setLabel(mode === 'verify' ? 'ทดสอบตรวจซอง TrueMoney' : 'จ่ายด้วยซอง TrueMoney')
+                    .setLabel('จ่ายด้วย TrueMoney')
+                    .setEmoji('🟠')
                     .setStyle(ButtonStyle.Secondary),
             );
             return await interaction.reply({

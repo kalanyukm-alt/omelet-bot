@@ -192,6 +192,9 @@ test('ปุ่มตัวละครให้เลือก Gank หรื�
     assert.deepEqual(menu.components[0].toJSON().components.map(component => component.custom_id), [
         'pay_gank:buy_yuri', 'pay_truemoney:buy_yuri',
     ]);
+    const trueMoneyButton = menu.components[0].toJSON().components[1];
+    assert.equal(trueMoneyButton.label, 'จ่ายด้วย TrueMoney');
+    assert.equal(trueMoneyButton.emoji.name, '🟠');
     assert.equal(menu.flags, 64);
     assert.doesNotMatch(menu.content, /OML-/);
 
