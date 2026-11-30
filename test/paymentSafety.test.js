@@ -242,11 +242,12 @@ test('โหมด verify ให้เฉพาะแอดมินตรวจ
     assert.equal(close.mock.callCount(), 1);
 });
 
-test('HTTP 403 หยุดก่อนรับซองและให้เปลี่ยนไป Gank สำหรับตัวละครเดิม', async (t) => {
+test('HTTP 403 หยุดก่อนรับซองและบันทึกขั้นที่ถูกปฏิเสธพร้อม Cloudflare Ray ID', async (t) => {
     setTrueMoneyMode(t, 'auto');
     for (const stage of ['campaign', 'verify']) {
         await t.test(stage, async (subtest) => {
-            const verifyRequest = subtest.mock.fn(async () => ({ httpOk: false, httpStatus: 403, body: null }));
+            const cfRay = 'abcdef1234567890-BKK';
+            const verifyRequest = subtest.mock.fn(async () => ({ httpOk: false, httpStatus: 403, body: null, cfRay }));
             const grantRole = subtest.mock.fn();
             const warn = subtest.mock.method(console, 'warn', () => {});
             subtest.mock.method(chromium, 'launch', async () => ({
@@ -254,7 +255,10 @@ test('HTTP 403 หยุดก่อนรับซองและให้เ�
                     newPage: async () => ({
                         setDefaultTimeout() {},
                         setDefaultNavigationTimeout() {},
-                        goto: async () => ({ status: () => stage === 'campaign' ? 403 : 200 }),
+                        goto: async () => ({
+                            status: () => stage === 'campaign' ? 403 : 200,
+                            headers: () => ({ 'cf-ray': cfRay }),
+                        }),
                         evaluate: verifyRequest,
                     }),
                 }),
@@ -284,10 +288,9 @@ test('HTTP 403 หยุดก่อนรับซองและให้เ�
             assert.equal(verifyRequest.mock.callCount(), stage === 'campaign' ? 0 : 1);
             if (stage === 'verify') assert.match(verifyRequest.mock.calls[0].arguments[1].requestUrl, /\/verify\?/);
             assert.equal(grantRole.mock.callCount(), 0);
-            assert.equal(warn.mock.calls[0].arguments[0], `[TrueMoney] HTTP 403 ที่ขั้น ${stage} — ยังไม่ได้รับซอง`);
+            assert.equal(warn.mock.calls[0].arguments[0], `[TrueMoney] HTTP 403 (${stage}, CF-Ray ${cfRay}) — ยังไม่ได้รับซอง`);
             const [reply] = editReply.mock.calls[0].arguments;
-            assert.match(reply.content, /HTTP 403.*ยังไม่ได้รับเงิน/);
-            assert.equal(reply.components[0].toJSON().components[0].custom_id, 'pay_gank:buy_yuri');
+            assert.match(reply, /HTTP 403.*ยังไม่ได้รับเงิน/);
         });
     }
 });
